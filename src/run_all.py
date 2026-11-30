@@ -9,6 +9,7 @@ import argparse
 import subprocess
 import sys
 from config import DATA_DIR, PROCESSED_DIR, SRC_DIR
+from detect_attachments import SCANS
 
 # excluded directories dict
 EXCLUDED = {}
@@ -48,7 +49,7 @@ def main():
     detect_flags = ["--reverse"] if args.reverse else []
 
     for s in samples:
-        for scan in ("T1", "T2"):
+        for scan in SCANS:
             # no stale files
             (PROCESSED_DIR / s /
              f"{scan}_attachments.csv").unlink(missing_ok=True)

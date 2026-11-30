@@ -14,18 +14,22 @@ Output: data/processed/<sample>/profile_<tag>_<k>.png
 
 Usage:
     # pick by hand on T1, then the same attachments on T2 (cases with T1_to_T2.npy)
-    python src/profile_attachment.py --sample 1 --file T1.stl
-    python src/profile_attachment.py --sample 1 --file T2.stl --load-picks T1 \
+    python src/test/profile_attachment.py --sample 1 --file T1.stl
+    python src/test/profile_attachment.py --sample 1 --file T2.stl --load-picks T1 \
         --transform data/processed/1/T1_to_T2.npy
 
     # pick by hand on any file
-    python src/profile_attachment.py --sample 5 --file T2.stl
-    python src/profile_attachment.py --sample 4 --file T1.stl --slab 0.2 --grid 0.3
+    python src/test/profile_attachment.py --sample 5 --file T2.stl
+    python src/test/profile_attachment.py --sample 4 --file T1.stl --slab 0.2 --grid 0.3
 """
 
-from ..config import PROCESSED_DIR, DATA_DIR
-import argparse
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # src/
+
+from config import PROCESSED_DIR, DATA_DIR
+import argparse
 
 import matplotlib
 matplotlib.use("Agg")
@@ -52,22 +56,10 @@ def resolve_mesh_path(sample, file):
 
 
 def pick_points(mesh):
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = mesh.vertices
-    pcd.normals = mesh.vertex_normals      # needed for shaded rendering
-    pcd.paint_uniform_color([0.7, 0.7, 0.7])
-    vis = o3d.visualization.VisualizerWithEditing()
-    vis.create_window(window_name="Pick the CENTRE of attachments "
-                      "(Shift+Left Click, Q to finish)", width=1024, height=768)
-    vis.add_geometry(pcd)
-    vis.get_render_option().point_size = 2.0
-    print("\nShift + Left Click : add a point (centre of an attachment)")
-    print("Shift + Right Click: remove the last point")
-    print("Q / Esc            : finish")
-    vis.run()
-    idx = vis.get_picked_points()
-    vis.destroy_window()
-    return np.asarray(mesh.vertices)[idx]
+    from align import pick_points as gui_pick
+    return gui_pick(mesh, "Pick the CENTRE of attachments "
+                    "(Shift+Left Click, Shift+Right removes last, Q to finish)",
+                    min_pairs=1)
 
 
 def load_picks(args, out_dir, points, tree):

@@ -1,12 +1,12 @@
 """
-Align T1 to T2 with robust point-to-plane ICP, starting from picked points.
+Rigid alignment of T1 onto T2 (T2 fixed): hand-picked point pairs, then robust
+point-to-plane ICP.
+
+Output: data/processed/<sample>/T1_to_T2.npy, T1_aligned.stl
 
 Usage:
-    python src/align.py --sample 1            # pick points, run ICP, save
-    python src/align.py --sample 1 --check    # only report the saved alignment
-
-Output: data/processed/<sample>/T1_to_T2.npy,
-        data/processed/<sample>/T1_aligned.stl
+    python src/align.py --sample 1
+    python src/align.py --sample 1 --check --show heatmap
 """
 
 import argparse
@@ -14,205 +14,387 @@ import argparse
 import numpy as np
 import open3d as o3d
 
-from config import PROCESSED_DIR, DATA_DIR
-from detect_attachments import load_mesh, GRAY
+from config import DATA_DIR, PROCESSED_DIR
+from detect_attachments import GRAY, load_mesh
 
+# mm
 MIN_PAIRS = 4
 SAMPLE_POINTS = 100_000
-NORMAL_RADIUS = 0.75  # mm
-# ICP stages: (max correspondence distance, Tukey cut-off), both in mm
-STAGES = [(3.0, 1.0), (1.0, 0.3), (0.3, 0.1)]
-PICK_RMSE_WARN = 1.0  # mm
+NORMAL_RADIUS = 0.75
+# (max correspondence, Tukey cut-off)
+STAGES = ((3.0, 1.0), (1.0, 0.3), (0.3, 0.1))
+PICK_RMSE_WARN = 1.0
 FITNESS_WARN = 0.5
-OVERLAP_MM = 1.0  # T1 vertices farther than this from T2 are not shared geometry
-# Picking view: camera on the +z side looking toward -z, +y up (buccal view, gingiva on top).
-# Same frame for all active cases; check it when a new case is added.
-VIEW_FRONT = (0.0, 0.0, 1.0)
+COLLINEAR_RATIO = 0.05
+OVERLAP_MM = 1.0
+HEATMAP_MAX = 0.3
+SEED = 0
+VIEW_FRONT = (0.0, 0.0, 1.0)  # buccal view, +y (gingiva) up
 VIEW_UP = (0.0, 1.0, 0.0)
-PICK_POINT_SIZE = 3.0
+# sphere drawn at every picked vertex
+PICK_MARKER_RADIUS = 0.7
+PICK_MARKER_COLOR = (0.1, 0.9, 0.2)
+PICK_FOV = 60.0  # vertical field of view of the pick window, degrees
 
 
-def pick_points(mesh, title):
+def transform_path(sample):
+    return PROCESSED_DIR / str(sample) / "T1_to_T2.npy"
+
+
+def aligned_path(sample):
+    return PROCESSED_DIR / str(sample) / "T1_aligned.stl"
+
+
+def load_scans(sample):
+    d = DATA_DIR / str(sample)
+    return load_mesh(d / "T1.stl"), load_mesh(d / "T2.stl")
+
+
+def load_transform(sample):
+    p = transform_path(sample)
+    if not p.exists():
+        raise FileNotFoundError(f"{p} not found; run align.py first")
+    return np.load(p)
+
+
+def apply_transform(points, T):
+    return np.asarray(points) @ T[:3, :3].T + T[:3, 3]
+
+
+_GUI_READY = False
+
+
+def gui_application():
+    """gui.Application, initialized once per process."""
+    global _GUI_READY
+    app = o3d.visualization.gui.Application.instance
+    if not _GUI_READY:
+        app.initialize()
+        _GUI_READY = True
+    return app
+
+
+def picked_vertex(camera, raycast, faces, points, x, y, size):
+    """Nearest mesh vertex to the surface point under pixel (x, y), or None."""
+    inv = np.linalg.inv(np.asarray(camera.get_view_matrix(), dtype=float))
+    half_h = np.tan(np.radians(PICK_FOV / 2))
+    half_w = half_h * size[0] / size[1]
+    nx, ny = 2.0 * x / size[0] - 1.0, 1.0 - 2.0 * y / size[1]
+    d = inv[:3, :3] @ np.array([nx * half_w, ny * half_h, -1.0])
+    d /= np.linalg.norm(d)
+    o = inv[:3, 3]
+    rays = o3d.core.Tensor(np.array([[*o, *d]], dtype=np.float32))
+    ans = raycast.cast_rays(rays)
+    t = float(ans["t_hit"].numpy()[0])
+    if not np.isfinite(t):
+        return None
+    hit = o + t * d
+    tri = faces[int(ans["primitive_ids"].numpy()[0])]
+    return int(tri[np.argmin(np.linalg.norm(points[tri] - hit, axis=1))])
+
+
+def scene_lights(fs):
+    # the default lighting profile is ambient-heavy and looks washed out;
+    # world-fixed key/fill/rim lights keep the surface crisp
+    fs.enable_indirect_light(True)
+    fs.set_indirect_light_intensity(10000.0)
+    white = np.array([1.0, 1.0, 1.0], np.float32)
+    fs.add_directional_light(
+        "key", white, np.array([-0.4, -0.6, -0.8], np.float32), 90000.0, False)
+    fs.add_directional_light(
+        "fill", white, np.array([0.8, -0.1, -0.6], np.float32), 25000.0, False)
+    fs.add_directional_light(
+        "rim", white, np.array([0.0, 0.8, -0.4], np.float32), 15000.0, False)
+
+
+def fit_camera(scene_widget, geoms):
+    pts = np.vstack([np.asarray(g.vertices) for g in geoms])
+    bounds = o3d.geometry.AxisAlignedBoundingBox(pts.min(0), pts.max(0))
+    centre = (bounds.min_bound + bounds.max_bound) / 2
+    eye = centre + np.asarray(VIEW_FRONT, dtype=float) * (
+        np.linalg.norm(bounds.max_bound - bounds.min_bound) /
+        2 / np.tan(np.radians(PICK_FOV / 2)))
+    scene_widget.setup_camera(PICK_FOV, bounds, centre.astype(np.float32))
+    scene_widget.look_at(centre.astype(np.float32), eye.astype(np.float32),
+                         np.asarray(VIEW_UP, dtype=np.float32))
+
+
+def gui_show(geoms, title):
+    """Show (vertex-colored) meshes in a gui window; Q/Enter/close finishes."""
+    gui = o3d.visualization.gui
+    rendering = o3d.visualization.rendering
+    app = gui_application()
+    w = app.create_window(title, 1024, 768)
+    sw = gui.SceneWidget()
+    sw.scene = rendering.Open3DScene(w.renderer)
+    sw.scene.set_background(np.array([0.85, 0.85, 0.85, 1.0], np.float32))
+    mat = rendering.MaterialRecord()
+    mat.shader = "defaultLit"
+    mat.base_color = [1.0, 1.0, 1.0, 1.0]
+    mat.base_roughness = 0.9
+    for i, g in enumerate(geoms):
+        sw.scene.add_geometry(f"mesh_{i}", g, mat,
+                              add_downsampled_copy_for_fast_rendering=False)
+    scene_lights(sw.scene.scene)
+    fit_camera(sw, geoms)
+    w.add_child(sw)
+
+    def on_key(event):
+        if event.type == gui.KeyEvent.Type.DOWN and \
+                event.key in (gui.KeyName.ENTER, gui.KeyName.Q):
+            w.close()
+            return gui.Widget.EventCallbackResult.HANDLED
+        return gui.Widget.EventCallbackResult.IGNORED
+
+    sw.set_on_key(on_key)
+    w.set_on_key(on_key)
+    app.run()
+
+
+def pick_points(mesh, title, n_required=None, min_pairs=MIN_PAIRS):
     """
-    Pick mesh vertices. Returns an (N, 3) array.
-    Open3D picks points only from a PointCloud, so the cloud is made of the mesh vertices
-    (picked index = vertex index).
-
-    Controls:
-        Shift + Left Click  : add a point
-        Shift + Right Click : remove the last point
-        Q / Esc             : finish picking
+    Pick vertices on the solid mesh: Shift + left click adds one, Shift + right click
+    removes the last one, Q or Enter finishes. Every pick is drawn as a small sphere.
+    Returns the picked vertices in click order.
     """
-    vertices = np.asarray(mesh.vertices)
-    front = np.asarray(VIEW_FRONT, dtype=float)
+    gui = o3d.visualization.gui
+    rendering = o3d.visualization.rendering
+    points = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.triangles)
+    need = n_required or min_pairs
 
-    # normals only for shading: turn them toward the camera (STL orientation is inconsistent)
-    normals = np.asarray(mesh.vertex_normals)
-    normals = normals * np.where(normals @ front < 0, -1.0, 1.0)[:, None]
+    raycast = o3d.t.geometry.RaycastingScene()
+    raycast.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+    sphere = o3d.geometry.TriangleMesh.create_sphere(
+        PICK_MARKER_RADIUS, resolution=16)
+    sphere.compute_vertex_normals()
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(vertices)
-    pcd.normals = o3d.utility.Vector3dVector(normals)
-    pcd.paint_uniform_color(GRAY)
-    center = vertices.mean(axis=0)
+    scan_mat = rendering.MaterialRecord()
+    scan_mat.shader = "defaultLit"
+    scan_mat.base_color = [*GRAY, 1.0]
+    scan_mat.base_roughness = 0.9
+    marker_mat = rendering.MaterialRecord()
+    marker_mat.shader = "defaultLit"
+    marker_mat.base_color = [*PICK_MARKER_COLOR, 1.0]
+    marker_mat.base_roughness = 0.4
 
+    app = gui_application()
     while True:
-        vis = o3d.visualization.VisualizerWithEditing()
-        vis.create_window(window_name=title, width=1024, height=768)
-        vis.add_geometry(pcd)
-        vis.get_render_option().point_size = PICK_POINT_SIZE
-        view = vis.get_view_control()
-        view.set_lookat(center)
-        view.set_front(list(VIEW_FRONT))
-        view.set_up(list(VIEW_UP))
-        view.set_zoom(0.6)
-
+        picks = []
+        press = []
         print(f"\n[{title}]")
-        print("  Shift + Left Click  : add a point")
-        print("  Shift + Right Click : remove the last point")
-        print("  Q / Esc             : finish picking")
-        print(f"  Pick at least {MIN_PAIRS} points, spread across the arch.")
+        print("  Shift + left click: pick a point")
+        print("  Shift + right click: remove the last point")
+        print("  Q or Enter: finish")
 
-        vis.run()
-        indices = vis.get_picked_points()
-        vis.destroy_window()
+        w = app.create_window(title, 1024, 768)
+        scene_widget = gui.SceneWidget()
+        scene_widget.scene = rendering.Open3DScene(w.renderer)
+        scene_widget.scene.set_background(
+            np.array([0.85, 0.85, 0.85, 1.0], dtype=np.float32))
+        scene_widget.scene.add_geometry(
+            "scan", mesh, scan_mat,
+            add_downsampled_copy_for_fast_rendering=False)
+        scene_lights(scene_widget.scene.scene)
+        fit_camera(scene_widget, [mesh])
+        w.add_child(scene_widget)
 
-        if len(indices) >= MIN_PAIRS:
-            points = vertices[indices].astype(float)
-            print(f"[+] {len(points)} points picked:")
-            for i, p in enumerate(points, 1):
-                print(f"    {i}: {np.round(p, 3)}")
-            return points
+        def add(i):
+            if i in picks:
+                print(f"  vertex {i} is already picked")
+                return
+            picks.append(i)
+            m = o3d.geometry.TriangleMesh(sphere)
+            m.translate(points[i])
+            scene_widget.scene.add_geometry(
+                f"marker_{i}", m, marker_mat,
+                add_downsampled_copy_for_fast_rendering=False)
+            print(f"  pick {len(picks)}: vertex {i}")
+            scene_widget.force_redraw()
 
-        print(f"[!] Only {len(indices)} point(s) picked, need at least "
-              f"{MIN_PAIRS}. Starting over.")
+        def remove_last():
+            if not picks:
+                print("  nothing to remove")
+                return
+            i = picks.pop()
+            scene_widget.scene.remove_geometry(f"marker_{i}")
+            print(f"  removed vertex {i} ({len(picks)} left)")
+            scene_widget.force_redraw()
+
+        def on_mouse(event):
+            shift = event.is_modifier_down(gui.KeyModifier.SHIFT)
+            if event.type == gui.MouseEvent.Type.BUTTON_DOWN and shift:
+                if event.is_button_down(gui.MouseButton.LEFT):
+                    press.append((event.x, event.y))
+                elif event.is_button_down(gui.MouseButton.RIGHT):
+                    remove_last()
+                return gui.Widget.EventCallbackResult.HANDLED
+            if event.type == gui.MouseEvent.Type.BUTTON_UP and press:
+                x0, y0 = press.pop()
+                if abs(event.x - x0) + abs(event.y - y0) <= 4:  # a click, not a drag
+                    f = scene_widget.frame
+                    i = picked_vertex(scene_widget.scene.camera, raycast, faces,
+                                      points, event.x, event.y,
+                                      (f.width, f.height))
+                    if i is not None:
+                        add(i)
+                return gui.Widget.EventCallbackResult.HANDLED
+            return gui.Widget.EventCallbackResult.IGNORED
+
+        def on_key(event):
+            if event.type == gui.KeyEvent.Type.DOWN and \
+                    event.key in (gui.KeyName.ENTER, gui.KeyName.Q):
+                w.close()
+                return gui.Widget.EventCallbackResult.HANDLED
+            return gui.Widget.EventCallbackResult.IGNORED
+
+        scene_widget.set_on_mouse(on_mouse)
+        scene_widget.set_on_key(on_key)
+        w.set_on_key(on_key)
+        app.run()
+
+        if (len(picks) == n_required) if n_required else (len(picks) >= min_pairs):
+            return points[picks].astype(float)
+        print(f"{len(picks)} points picked, need {'exactly ' if n_required else '>= '}"
+              f"{need}; pick again")
 
 
 def kabsch(src, dst):
-    """Rigid 4x4 transform mapping src[i] -> dst[i] (least squares, no scale)."""
-    if np.linalg.matrix_rank(src - src.mean(axis=0)) < 3:
-        raise ValueError(
-            "Picked points are collinear or coplanar. Spread them across the arch.")
-
+    """Least-squares rigid 4x4 transform with src[i] -> dst[i]."""
+    src, dst = np.asarray(src, float), np.asarray(dst, float)
     sc, dc = src.mean(axis=0), dst.mean(axis=0)
-    H = (src - sc).T @ (dst - dc)
-    U, _, Vt = np.linalg.svd(H)
+    s = np.linalg.svd(src - sc, compute_uv=False)
+    if s[1] < COLLINEAR_RATIO * s[0]:
+        raise ValueError("picked points are nearly collinear")
+    U, _, Vt = np.linalg.svd((src - sc).T @ (dst - dc))
     d = np.sign(np.linalg.det(Vt.T @ U.T))
     R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
     T = np.eye(4)
-    T[:3, :3] = R
-    T[:3, 3] = dc - R @ sc
+    T[:3, :3], T[:3, 3] = R, dc - R @ sc
     return T
 
 
-def sample_cloud(mesh, with_normals):
-    """Uniform surface samples; normals (unoriented) only where needed."""
-    pcd = mesh.sample_points_uniformly(number_of_points=SAMPLE_POINTS)
-    if with_normals:
-        pcd.estimate_normals(
-            search_param=o3d.geometry.KDTreeSearchParamHybrid(
-                radius=NORMAL_RADIUS, max_nn=30))
-    return pcd
-
-
-def surface_distance(points, mesh):
-    """Exact distance (mm) from each point to the triangle surface of mesh."""
-    scene = o3d.t.geometry.RaycastingScene()
-    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
-    query = o3d.core.Tensor(np.asarray(points, dtype=np.float32))
-    return scene.compute_distance(query).numpy()
-
-
-def report_quality(t1, t2, T):
-    """Distance of every T1 vertex to the T2 surface, shared geometry only."""
-    moved = np.asarray(t1.vertices) @ T[:3, :3].T + T[:3, 3]
-    dist = surface_distance(moved, t2)
-    shared = dist[dist < OVERLAP_MM]
-    print("\n" + "=" * 50)
-    print(f"T1 vertices within {OVERLAP_MM} mm of T2 : "
-          f"{len(shared) / len(dist) * 100:.1f} %")
-    print(f"distance median / p90 : {np.median(shared):.3f} / "
-          f"{np.percentile(shared, 90):.3f} mm")
-    print(f"share below 0.05 / 0.10 mm : "
-          f"{np.mean(shared < 0.05) * 100:.1f} / "
-          f"{np.mean(shared < 0.10) * 100:.1f} %")
-    print("=" * 50)
-
-
-def main(sample_id, check_only):
-    sample_dir = DATA_DIR / sample_id
-    out_dir = PROCESSED_DIR / sample_id
-    t1 = load_mesh(sample_dir / "T1.stl")
-    t2 = load_mesh(sample_dir / "T2.stl")
-
-    if check_only:
-        report_quality(t1, t2, np.load(out_dir / "T1_to_T2.npy"))
-        return
-
-    # 1. Pick corresponding points, in the same order on both meshes
-    p1 = pick_points(t1, "T1 - pick points WITHOUT attachments")
-    p2 = pick_points(t2, "T2 - pick the SAME points in the SAME order")
-    if len(p1) != len(p2):
-        raise RuntimeError(
-            f"Point counts differ: T1={len(p1)}, T2={len(p2)}. Run again.")
-
-    # 2. Initial alignment from picked pairs
+def initial_transform(p1, p2):
+    """Kabsch on picks. Returns (T, rmse)."""
     T = kabsch(p1, p2)
-    residual = np.linalg.norm((p1 @ T[:3, :3].T + T[:3, 3]) - p2, axis=1)
-    pick_rmse = float(np.sqrt(np.mean(residual ** 2)))
-    print(f"\nInitial alignment RMSE on picks: {pick_rmse:.3f} mm")
-    if pick_rmse > PICK_RMSE_WARN:
-        print("[!] Picks disagree more than expected. "
-              "The same physical points may not match.")
+    res = np.linalg.norm(apply_transform(p1, T) - p2, axis=1)
+    rmse = float(np.sqrt(np.mean(res ** 2)))
+    if rmse > PICK_RMSE_WARN:
+        print(f"[!] pick rmse {rmse:.2f} mm, worst pick #{res.argmax() + 1}")
+    return T, rmse
 
-    # 3. Robust point-to-plane ICP, coarse to fine
-    src = sample_cloud(t1, with_normals=False)
-    dst = sample_cloud(t2, with_normals=True)
-    criteria = o3d.pipelines.registration.ICPConvergenceCriteria(
-        relative_fitness=1e-6, relative_rmse=1e-6, max_iteration=100)
 
-    for i, (max_dist, k) in enumerate(STAGES, 1):
-        estimation = o3d.pipelines.registration.TransformationEstimationPointToPlane(
-            o3d.pipelines.registration.TukeyLoss(k))
-        result = o3d.pipelines.registration.registration_icp(
-            src, dst, max_dist, T, estimation, criteria)
-        T = result.transformation
-        print(f"[{i}/{len(STAGES)}] max dist {max_dist} mm, Tukey {k} mm: "
-              f"fitness {result.fitness:.4f}, inlier_rmse {result.inlier_rmse:.4f} mm")
-        if result.fitness < FITNESS_WARN:
-            print("[!] Low fitness. The alignment may be wrong. Re-check the picks.")
+def refine_icp(src_mesh, dst_mesh, T_init, stages=STAGES, seed=SEED):
+    """Coarse-to-fine robust point-to-plane ICP. Returns (T, fitness, inlier rmse)."""
+    reg = o3d.pipelines.registration
+    if hasattr(o3d.utility, "random"):
+        o3d.utility.random.seed(seed)
+    src = src_mesh.sample_points_uniformly(SAMPLE_POINTS)
+    dst = dst_mesh.sample_points_uniformly(SAMPLE_POINTS)
+    dst.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=NORMAL_RADIUS,
+                                                              max_nn=30))
+    criteria = reg.ICPConvergenceCriteria(1e-6, 1e-6, 100)
+    T = np.asarray(T_init, float)
+    for max_dist, k in stages:
+        est = reg.TransformationEstimationPointToPlane(reg.TukeyLoss(k))
+        r = reg.registration_icp(src, dst, max_dist, T, est, criteria)
+        T = np.asarray(r.transformation)
+    if r.fitness < FITNESS_WARN:
+        print(f"[!] low ICP fitness {r.fitness:.2f}; check the picks")
+    return T, float(r.fitness), float(r.inlier_rmse)
 
-    # 4. Quality
-    report_quality(t1, t2, T)
 
-    # 5. Save
-    out_dir.mkdir(parents=True, exist_ok=True)
-    np.save(out_dir / "T1_to_T2.npy", T)
+def distance_map(t1, t2, T):
+    """Unsigned distance (mm) of each aligned T1 vertex to the T2 surface."""
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(t2))
+    q = o3d.core.Tensor(apply_transform(t1.vertices, T).astype(np.float32))
+    return scene.compute_distance(q).numpy()
 
-    t1_aligned = o3d.geometry.TriangleMesh(t1)
-    t1_aligned.transform(T)
-    t1_aligned.compute_triangle_normals()
-    o3d.io.write_triangle_mesh(str(out_dir / "T1_aligned.stl"), t1_aligned)
-    print(f"Saved to {out_dir}")
 
-    # 6. Preview: T1 orange, T2 blue
-    preview_t1 = o3d.geometry.TriangleMesh(t1_aligned)
-    preview_t2 = o3d.geometry.TriangleMesh(t2)
-    preview_t1.compute_vertex_normals()
-    preview_t2.compute_vertex_normals()
-    preview_t1.paint_uniform_color([1.0, 0.706, 0.0])
-    preview_t2.paint_uniform_color([0.0, 0.651, 0.929])
-    o3d.visualization.draw_geometries(
-        [preview_t1, preview_t2], window_name="T1 (orange) vs T2 (blue)",
-        width=1024, height=768)
+def alignment_quality(T, dist):
+    """Rotation and distance statistics on shared geometry (< OVERLAP_MM)."""
+    shared = dist[dist < OVERLAP_MM]
+    angle = np.degrees(
+        np.arccos(np.clip((np.trace(T[:3, :3]) - 1) / 2, -1, 1)))
+    q = dict(rotation_deg=float(angle),
+             shared_pct=100 * len(shared) / len(dist))
+    if len(shared):
+        q.update(median_mm=float(np.median(shared)),
+                 p90_mm=float(np.percentile(shared, 90)),
+                 below_010_pct=float(100 * np.mean(shared < 0.10)))
+    return q
+
+
+def format_quality(q):
+    if "median_mm" not in q:
+        return "[!] no shared geometry: alignment failed"
+    return (f"rot {q['rotation_deg']:.1f} deg | overlap {q['shared_pct']:.1f} % | "
+            f"dist median {q['median_mm']:.3f} p90 {q['p90_mm']:.3f} mm | "
+            f"<0.1 mm {q['below_010_pct']:.1f} %")
+
+
+def show(t1, t2, T, dist, mode):
+    a = o3d.geometry.TriangleMesh(t1)
+    a.transform(T)
+    if mode == "heatmap":
+        x = np.clip(dist / HEATMAP_MAX, 0, 1)[:, None]
+        a.vertex_colors = o3d.utility.Vector3dVector(
+            (1 - x) * [0.1, 0.3, 1.0] + x * [1.0, 0.1, 0.1])
+        gui_show([a], f"T1 -> T2 distance (red >= {HEATMAP_MAX} mm)")
+    else:
+        b = o3d.geometry.TriangleMesh(t2)
+        a.paint_uniform_color([1.0, 0.706, 0.0])
+        b.paint_uniform_color([0.0, 0.651, 0.929])
+        gui_show([a, b], "T1 (orange) / T2 (blue)")
+
+
+def align_sample(sample, force=True, show_mode="overlay"):
+    """
+    Align one sample and save the result. With force=False an existing transform is
+    reused (no picking). show_mode: "overlay", "heatmap" or None. Returns (T, quality).
+    """
+    sample = str(sample)
+    t1, t2 = load_scans(sample)
+    if not force and transform_path(sample).exists():
+        T = load_transform(sample)
+        pick_rmse = None
+    else:
+        p1 = pick_points(t1, "T1: pick points WITHOUT attachments")
+        p2 = pick_points(t2, "T2: same points, same order", n_required=len(p1))
+        T0, pick_rmse = initial_transform(p1, p2)
+        T, _, _ = refine_icp(t1, t2, T0)
+        transform_path(sample).parent.mkdir(parents=True, exist_ok=True)
+        np.save(transform_path(sample), T)
+        moved = o3d.geometry.TriangleMesh(t1)
+        moved.transform(T)
+        moved.compute_triangle_normals()
+        o3d.io.write_triangle_mesh(str(aligned_path(sample)), moved)
+
+    dist = distance_map(t1, t2, T)
+    q = alignment_quality(T, dist)
+    q["pick_rmse_mm"] = pick_rmse
+    prefix = f"[{sample}] " + \
+        (f"picks {pick_rmse:.2f} mm | " if pick_rmse else "")
+    print(prefix + format_quality(q))
+    if show_mode:
+        show(t1, t2, T, dist, show_mode)
+    return T, q
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Align T1 to T2.")
+    ap.add_argument("--sample", required=True)
+    ap.add_argument("--check", action="store_true",
+                    help="report the saved alignment instead of aligning")
+    ap.add_argument(
+        "--show", choices=["overlay", "heatmap", "none"], default="overlay")
+    args = ap.parse_args()
+    if args.check:
+        load_transform(args.sample)  # fail early instead of starting to pick
+    align_sample(args.sample, force=not args.check,
+                 show_mode=None if args.show == "none" else args.show)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Align T1 to T2 with robust point-to-plane ICP.")
-    parser.add_argument("--sample", required=True,
-                        help="Sample folder name, e.g. 1")
-    parser.add_argument("--check", action="store_true",
-                        help="Only report the quality of the saved alignment")
-    args = parser.parse_args()
-    main(args.sample, args.check)
+    main()

@@ -14,12 +14,17 @@ Input : data/<sample>/T2.stl
 Output: data/processed/<sample>/compare_<k>.png
 
 Usage:
-    python src/profile_attachment.py --sample 1 --file T1.stl     # saves picks_T1.npy
-    python src/profile_compare.py --sample 1
+    python src/test/profile_attachment.py --sample 1 --file T1.stl   # saves picks_T1.npy
+    python src/test/profile_compare.py --sample 1
 """
 
-from test.profile_attachment import occlusal_axis, local_frame
-from ..config import DATA_DIR, PROCESSED_DIR
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # src/
+
+from profile_attachment import occlusal_axis, local_frame
+from config import DATA_DIR, PROCESSED_DIR
 import argparse
 
 import matplotlib
