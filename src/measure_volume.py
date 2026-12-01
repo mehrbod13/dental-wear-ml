@@ -40,16 +40,17 @@ import numpy as np
 
 from config import PROCESSED_DIR, PROJECT_ROOT
 from detect_attachments import SCANS, load_mesh, scan_path
+# mm
+H95_TOL = 1e-3
 
-H95_TOL = 1e-3  # mm
 
-
+# Prints a yellow warning.
 def warn(msg):
     print(f"\033[33m[WARNING] {msg}\033[0m")
 
 
+# Volume of one attachment: sum of (projected triangle area * mean vertex height).
 def measure_attachment(points, faces, labels, height, row):
-    """Returns a dict of results or None if the mask is empty or has no triangles."""
     k = int(row["id"])
     in_reg = labels == k
     if not in_reg.any():
@@ -73,11 +74,8 @@ def measure_attachment(points, faces, labels, height, row):
                 h95=float(np.percentile(h_mask, 95)))
 
 
+# Volumes of all attachments of one scan; None if any input file is missing or mismatched.
 def measure_scan(sample, scan):
-    """
-    Returns {id: volume in mm3 or None} for one scan, or None if the scan cannot be measured
-    (a yellow warning is printed in that case). A failed attachment keeps its id with None.
-    """
     out_dir = PROCESSED_DIR / sample
     paths = {"mesh": scan_path(sample, scan),
              "labels": out_dir / f"{scan}_attachment_labels.npy",
@@ -111,6 +109,7 @@ def measure_scan(sample, scan):
             warn(f"{scan} #{k}: empty mask or no heights -> volume left empty")
             result[k] = None
             continue
+        # Detect stale files: mask and h95 must match the CSV row.
         if res["n_mask_vertices"] != int(row["n_vertices"]):
             warn(f"{scan} #{k}: mask has {res['n_mask_vertices']} vertices, "
                  f"CSV says {row['n_vertices']} (files from different runs?)")
@@ -128,8 +127,9 @@ def measure_scan(sample, scan):
     return result
 
 
-def main(args):
-    out_dir = PROCESSED_DIR / args.sample
+# Measures every scan of a sample and writes volumes.csv; returns the output path.
+def run(sample):
+    out_dir = PROCESSED_DIR / sample
     found = [s for s in SCANS if (out_dir / f"{s}_attachments.csv").exists()]
     if not found:
         raise SystemExit(f"\033[31m[ERROR] No <scan>_attachments.csv in {out_dir}. "
@@ -137,7 +137,7 @@ def main(args):
                          "Run detect_attachments.py first.\033[0m")
     print(f"Scans found: {', '.join(found)}")
 
-    results = {scan: measure_scan(args.sample, scan) for scan in found}
+    results = {scan: measure_scan(sample, scan) for scan in found}
     available = {s: r for s, r in results.items() if r is not None}
     if not available:
         raise SystemExit("\033[31m[ERROR] No scan could be measured "
@@ -164,6 +164,11 @@ def main(args):
                 row[f"{s}_volume_mm3"] = "" if v is None else f"{v:.4f}"
             wr.writerow(row)
     print(f"\nSaved {dst}")
+    return dst
+
+
+def main(args):
+    run(args.sample)
 
 
 if __name__ == "__main__":
