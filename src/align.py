@@ -355,7 +355,7 @@ def show(t1, t2, T, dist, mode):
 
 
 # Aligns one sample and saves the result; returns (T, quality dict).
-def align_sample(sample, force=True, show_mode="overlay"):
+def run(sample, force=True, show_mode="overlay"):
     sample = str(sample)
     t1, t2 = load_scans(sample)
     if not force and transform_path(sample).exists():
@@ -394,8 +394,8 @@ def main():
     args = ap.parse_args()
     if args.check:
         load_transform(args.sample)  # fail early instead of starting to pick
-    align_sample(args.sample, force=not args.check,
-                 show_mode=None if args.show == "none" else args.show)
+    run(args.sample, force=not args.check,
+        show_mode=None if args.show == "none" else args.show)
 
 
 if __name__ == "__main__":
