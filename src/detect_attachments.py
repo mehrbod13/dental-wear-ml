@@ -10,8 +10,8 @@ Attachments are bumps above the tooth surface. Each one is found in two steps:
 
 Clusters with a large seed area are accepted directly. Smaller ones only fill free slots
 up to EXPECTED_COUNT, and only with a clean ring fit. Candidates are rejected for overlap,
-spacing, area or height. qc_flag = "check" marks a poor ring fit or a large area; it does
-not reject the attachment.
+spacing, area, height or orientation. qc_flag = "check" marks a poor ring fit or a large
+area; it does not reject the attachment.
 
 Numbering runs along the arch, starting from the end with the smaller lateral coordinate.
 --reverse flips the order; --show-ids draws the ids.
@@ -97,6 +97,9 @@ MAX_AREA = 25.0
 MIN_TOP_H = 0.5           # mm, 95th percentile of h inside the region
 # true: case 1 0.77-1.05, case 2 1.02-2.01, case 12 1.26-2.23; wrong base: >= 2.7
 MAX_TOP_H = 2.5
+# Attachments sit on near-vertical buccal surfaces: |normal . occlusal| must stay small.
+# Kept attachments reached <= 0.49; false detections on the lingual ledge reached >= 0.85.
+MAX_N_OCC = 0.65
 
 # QC flag (not a rejection): base surface probably biased.
 # Also the limit for attachments accepted from weak seed clusters.
@@ -370,7 +373,7 @@ def grow_candidate(mem, dpts, bn, ctx, args):
     Stage 2 + cleanup for one seed cluster (member indices into the working points).
     Returns (candidate dict, "") or (None, reason).
     """
-    points, normals, vtree, areas, edges = ctx
+    points, normals, vtree, areas, edges, occ = ctx
     centre = dpts[mem].mean(axis=0)
     n_ref = bn[mem].mean(axis=0)
     n_ref /= np.linalg.norm(n_ref)
@@ -396,6 +399,7 @@ def grow_candidate(mem, dpts, bn, ctx, args):
         idx=idx, h=hh, cen=points[idx].mean(axis=0), area=area, h95=h95,
         h_top=float(hh[hh >= 0.8 * h95].mean()), rms=res["rms"], n_ring=res["n_ring"],
         trim=100.0 * (1 - len(idx) / n_before), n_ref=n_ref,
+        n_occ=abs(float(n_ref @ occ)),
         qc="check" if (res["rms"] > QC_MAX_RING_RMS or area > QC_MAX_AREA) else "ok")
     return cand, ""
 
@@ -416,12 +420,16 @@ def gate_reasons(c, kept, taken, args):
             f"area {c['area']:.1f} outside {args.min_area}-{args.max_area}")
     if not (MIN_TOP_H <= c["h95"] <= MAX_TOP_H):
         reasons.append(f"h95 {c['h95']:.2f} outside {MIN_TOP_H}-{MAX_TOP_H}")
+    if c["n_occ"] > MAX_N_OCC:
+        reasons.append(
+            f"normal along the occlusal axis (n.occ {c['n_occ']:.2f} > {MAX_N_OCC})")
     return reasons
 
 
 def describe(c):
     return (f"area={c['area']:5.2f} mm2 h95={c['h95']:.2f} h_top={c['h_top']:.2f} "
-            f"ring_rms={c['rms']:.3f} n_ring={c['n_ring']} trim={c['trim']:.0f}%")
+            f"ring_rms={c['rms']:.3f} n_ring={c['n_ring']} trim={c['trim']:.0f}% "
+            f"n_occ={c['n_occ']:.2f}")
 
 
 def evaluate_cluster(seed_area, mem, dpts, bn, h, ctx, kept, taken, args):
@@ -573,7 +581,7 @@ def main(args):
 
     # 6. Stage 2. Strong clusters first (largest seed area first; this order only decides
     #    which of two overlapping candidates survives). Final ids are assigned afterwards.
-    ctx = (points, normals, cKDTree(points), areas, mesh_edges)
+    ctx = (points, normals, cKDTree(points), areas, mesh_edges, occ)
     taken = np.zeros(n, dtype=bool)
     kept = []
 
