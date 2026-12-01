@@ -42,6 +42,7 @@ Usage:
 
 import argparse
 import csv
+from types import SimpleNamespace
 
 import numpy as np
 import open3d as o3d
@@ -67,7 +68,6 @@ ANN_OUT = 3.5
 # An annulus point is only used if its surface normal is roughly parallel to the centre
 # point's normal; this rejects points that belong to a neighbouring tooth or a wall.
 ANN_NORMAL_DOT = 0.65
-# Minimum number of annulus points required to attempt a fit.
 ANN_MIN_POINTS = 60
 # Of the 8 angular sectors around the centre, at least this many must contain points.
 # This prevents the fit from extrapolating across a missing side of the ring.
@@ -559,16 +559,29 @@ def show_ids(seg, rows):
                                           width=1024, height=768)
 
 
-# ---- main ----------------------------------------------------------------------------
-def main(args):
-    scan = args.scan
-    in_path = scan_path(args.sample, scan)
-    print(f"Input: {in_path}")
-    if not in_path.exists():
-        hint = " (run align.py first)" if scan == "T1_aligned" else ""
-        raise SystemExit(f"Missing file: {in_path}{hint}")
+# Defaults for run(), matching the argparse defaults.
+RUN_DEFAULTS = dict(
+    voxel=VOXEL, ann_in=ANN_IN, ann_out=ANN_OUT, ann_normal_dot=ANN_NORMAL_DOT,
+    ann_min_points=ANN_MIN_POINTS, ann_min_sectors=ANN_MIN_SECTORS,
+    max_rms=ANN_MAX_RMS, seed_height=SEED_HEIGHT, min_seed_area=MIN_SEED_AREA,
+    expected_count=EXPECTED_COUNT, min_separation=MIN_SEPARATION,
+    buccal_dot=BUCCAL_DOT, eps=DBSCAN_EPS, min_area=MIN_AREA, max_area=MAX_AREA,
+    edge_height=EDGE_HEIGHT, edge_rel=EDGE_REL, ring_in=RING_IN,
+    flip_normals=False, reverse=False, debug=False, show="seg", show_ids=False,
+)
 
-    mesh = load_mesh(in_path)
+
+# Detects attachments on one scan and saves the results; returns the output directory.
+# sample and scan are required; any other argparse keyword (voxel, ann_in, reverse, ...)
+# can be overridden via **overrides.
+def run(sample, scan="T1", **overrides):
+    args = SimpleNamespace(
+        **{**RUN_DEFAULTS, **overrides, "sample": sample, "scan": scan})
+    if scan == "T1_aligned" and not scan_path(sample, scan).exists():
+        raise SystemExit(
+            f"Missing file: {scan_path(sample, scan)} (run align.py first)")
+
+    mesh = load_mesh(scan_path(sample, scan))
     points = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.triangles)
     normals = np.asarray(mesh.vertex_normals).copy()
@@ -766,6 +779,13 @@ def main(args):
             window_name=("attachments (red)" if seg_view
                          else "h map (red = above base, +-0.4 mm)"),
             width=1024, height=768)
+    return out_dir
+
+
+# CLI entry point: parse argv and delegate to run().
+def main(args):
+    opts = vars(args).copy()
+    run(opts.pop("sample"), opts.pop("scan"), **opts)
 
 
 if __name__ == "__main__":
