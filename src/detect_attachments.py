@@ -52,61 +52,94 @@ from sklearn.cluster import DBSCAN
 
 from config import DATA_DIR, PROCESSED_DIR
 
-# ---- All lengths in millimetres ------------------------------------------------------
-# spacing of the working point set (same for fine/coarse scans)
+# ---- All lengths below are in millimetres unless stated otherwise. --------------------
+# The working point set is a uniform downsample of the mesh vertices at this spacing.
+# Using one voxel size makes the same thresholds valid for both fine and coarse scans.
 VOXEL = 0.3
 
-# Stage 1: annulus fit
-ANN_IN = 2.0              # annulus inner radius (outside the attachment wall)
-ANN_OUT = 3.5             # annulus outer radius
-# annulus points must have a normal this similar to the centre normal
+# ---- Stage 1: annulus fit around every candidate point --------------------------------
+# For each point, we fit a smooth surface (a quadric) to a ring of points around it.
+# Points clearly above that surface are considered seeds of an attachment.
+# The inner radius keeps the ring outside the attachment wall so the wall doesn't bias
+# the base fit; the outer radius limits how much of the tooth curvature we mix in.
+ANN_IN = 2.0
+ANN_OUT = 3.5
+# An annulus point is only used if its surface normal is roughly parallel to the centre
+# point's normal; this rejects points that belong to a neighbouring tooth or a wall.
 ANN_NORMAL_DOT = 0.65
+# Minimum number of annulus points required to attempt a fit.
 ANN_MIN_POINTS = 60
-# of 8 angular sectors that must contain points (no extrapolation)
+# Of the 8 angular sectors around the centre, at least this many must contain points.
+# This prevents the fit from extrapolating across a missing side of the ring.
 ANN_MIN_SECTORS = 5
-ANN_MAX_RMS = 0.15        # residual rms of the annulus fit; larger = not a clean surface
-SEED_HEIGHT = 0.5         # seed if this far above the annulus surface
-BORDER_MARGIN = 1.0       # ignore points closer than this to the scan border
-BUCCAL_DOT = 0.35         # min. alignment of normal with the outward arch direction
-DBSCAN_EPS = 0.7          # (at least 2.2 x voxel)
+# Maximum allowed residual rms of the annulus fit. A larger rms means the ring is not a
+# clean smooth surface (e.g. it crosses an edge), so the fit is rejected.
+ANN_MAX_RMS = 0.15
+# A point becomes a seed if it sits at least this far above the fitted annulus surface.
+SEED_HEIGHT = 0.5
+# Ignore points that are closer than this to the open mesh border; the surface is
+# incomplete there and fits near the border are unreliable.
+BORDER_MARGIN = 1.0
+# A working point is only evaluated if its normal points outward on the arch (i.e. it
+# faces the buccal side); occlusal and lingual surfaces are skipped.
+BUCCAL_DOT = 0.35
+# DBSCAN parameter used to group seed points that are close together into one cluster.
+# The effective eps is at least 2.2 * VOXEL so that the cluster cannot split a solid blob.
+DBSCAN_EPS = 0.7
 DBSCAN_MIN_SAMPLES = 5
-SEED_MIN_AREA = 0.5       # mm^2, clusters below this are ignored silently
-# mm^2. Clusters at or above this are accepted on their own.
-# true: case 1 >= 3.35, case 2 T1 >= 2.68, case 12 >= 2.48; case 2 T2 has one true
-# attachment at 0.78 (fragmented seeds). false: 1.38 (T1), 1.63 (T2). Seed area cannot
-# separate them, so smaller clusters only fill free slots (see EXPECTED_COUNT).
+# Seed clusters smaller than this surface area are discarded silently as noise.
+SEED_MIN_AREA = 0.5
+# Seed clusters at or above this area are trusted and accepted on their own; smaller
+# clusters are only used to fill remaining slots up to EXPECTED_COUNT and only if their
+# ring fit is clean, because seed area alone cannot reliably separate the smallest true
+# attachments from noise.
 MIN_SEED_AREA = 2.3
-# attachments per scan (reference Excel); 0 = no slot filling
+# How many attachments each scan is expected to contain (from the reference Excel).
+# 0 disables the "fill free slots with smaller clusters" behaviour.
 EXPECTED_COUNT = 14
-# mm. smallest true spacing seen in cases 1, 2, 12 is about 7.0; false duplicate in case 12 was 5.0
+# Minimum allowed distance between two attachment centres. Attachments on the same tooth
+# are naturally spaced further than this, so closer candidates are duplicates.
 MIN_SEPARATION = 5.5
 
-# Stage 2: ring fit and region growing (native mesh vertices)
-PATCH_RADIUS = 6.0        # vertices around the cluster centre that are considered
-SEED_RADIUS = 0.25        # initial region = vertices this close to seed points
-RING_IN = 0.4             # thin ring just outside the region
+# ---- Stage 2: ring fit and region growing on the native mesh vertices -----------------
+# Radius around the seed cluster centre in which we look for candidate region vertices.
+PATCH_RADIUS = 6.0
+# Initial region = native vertices within this distance of any seed point.
+SEED_RADIUS = 0.25
+# Thin ring just outside the current region that is used to fit the base surface. It is
+# kept narrow so it only sees the undisturbed tooth surface, not the attachment wall.
+RING_IN = 0.4
 RING_OUT = 1.6
-RING_NORMAL_DOT = 0.8     # removes the steep wall from the ring
-EDGE_HEIGHT = 0.25        # region = vertices at least this far above the base surface
-EDGE_REL = 0.3            # cleanup: also at least this fraction of the region's h95
-GROW_STEP = 1.0           # region can grow by at most this per iteration
-MAX_EXTENT = 3.0          # region stays within this distance of the cluster centre
+# The ring fit ignores points whose normal deviates too much from the reference normal,
+# which removes the steep attachment wall from the ring.
+RING_NORMAL_DOT = 0.8
+# A vertex belongs to the region if it is at least this far above the fitted base.
+EDGE_HEIGHT = 0.25
+# Cleanup step: also require the vertex to be at least this fraction of the region's
+# 95th-percentile height, which trims the low foot of the attachment.
+EDGE_REL = 0.3
+# The region can only grow by this much (in mm) in a single iteration, which stops it
+# from jumping onto a neighbouring tooth through a thin bridge.
+GROW_STEP = 1.0
+# The region must stay within this distance of the seed cluster centre.
+MAX_EXTENT = 3.0
+# How many times we re-fit the ring and re-grow the region before stopping.
 REFINE_ITERS = 4
+# Regions smaller than this many vertices are considered too fragmented to be real.
 MIN_REGION_VERTICES = 20
 
-# Final acceptance
-MIN_AREA = 2.0            # mm^2 (footprint, real surface area)
+# ---- Final acceptance criteria for a fully grown candidate ----------------------------
+MIN_AREA = 2.0            # mm^2, footprint surface area of the attachment
 MAX_AREA = 25.0
-MIN_TOP_H = 0.5           # mm, 95th percentile of h inside the region
-# true: case 1 0.77-1.05, case 2 1.02-2.01, case 12 1.26-2.23; wrong base: >= 2.7
-MAX_TOP_H = 2.5
+MIN_TOP_H = 0.5           # mm, 95th percentile of the height inside the region
+MAX_TOP_H = 2.5           # a value above this means the base surface was mis-fitted
 
-# QC flag (not a rejection): base surface probably biased.
-# Also the limit for attachments accepted from weak seed clusters.
-QC_MAX_RING_RMS = 0.10    # mm; kept attachments in case 2 were 0.038-0.160
-QC_MAX_AREA = 16.0        # mm^2; kept attachments in case 2 were 9-16.3
+# QC flag (not a rejection): the base surface is probably biased or the area is large.
+# The same thresholds also gate attachments that come from weak seed clusters.
+QC_MAX_RING_RMS = 0.10    # mm
+QC_MAX_AREA = 16.0        # mm^2
 
-# --show-ids: length of the leader line drawn outward from each attachment
+# Length of the black leader line drawn outward from each attachment in --show-ids.
 LEADER_LENGTH = 6.0
 
 SCANS = ("T1", "T2", "T1_aligned")
@@ -118,18 +151,20 @@ ORANGE = [1.0, 0.55, 0.0]
 
 
 # ---- helpers -------------------------------------------------------------------------
+
+# Returns the file path of a scan. Raw scans (T1, T2) live in data/<sample>/; the
+# aligned T1 written by align.py lives in data/processed/<sample>/.
 def scan_path(sample, scan):
-    """Raw scans are in data/<sample>; T1_aligned.stl is written by align.py."""
     if scan == "T1_aligned":
         return PROCESSED_DIR / sample / "T1_aligned.stl"
     return DATA_DIR / sample / f"{scan}.stl"
 
 
+# The single place where a scan is read and cleaned. Duplicated vertices and degenerate
+# triangles are removed and vertex normals are computed. The vertex order of the result
+# is the same order used by the label and height files, so every script must load meshes
+# through this function to stay consistent.
 def load_mesh(path):
-    """
-    The one place where a scan is read and cleaned. Vertex order of the result is the order
-    of the label / height files, so every script must load meshes through this function.
-    """
     mesh = o3d.io.read_triangle_mesh(str(path))
     mesh.remove_duplicated_vertices()
     mesh.remove_degenerate_triangles()
@@ -137,16 +172,21 @@ def load_mesh(path):
     return mesh
 
 
+# Returns a copy of mesh with the given per-vertex colors applied.
 def colored(mesh, colors):
     m = o3d.geometry.TriangleMesh(mesh)
     m.vertex_colors = o3d.utility.Vector3dVector(colors)
     return m
 
 
+# Returns every triangle edge as an (M, 2) array of vertex index pairs (3 edges per
+# face). Used by border detection and by connected-component cleanup.
 def edges_of(faces):
     return np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
 
 
+# Splits each triangle's area evenly among its three vertices and sums per vertex. The
+# result is the surface area "owned" by each vertex, used to turn vertex sets into mm^2.
 def vertex_areas(points, faces):
     a, b, c = points[faces[:, 0]], points[faces[:, 1]], points[faces[:, 2]]
     face_area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
@@ -154,8 +194,10 @@ def vertex_areas(points, faces):
                        minlength=len(points))
 
 
+# Returns a boolean mask of vertices lying on an open border of the mesh, i.e. edges
+# that belong to only one triangle. Such vertices are excluded from detection because
+# the surface is not closed there.
 def border_vertices(faces, n):
-    """Vertices on an open border of the mesh (edges used by only one face)."""
     e = np.sort(edges_of(faces), axis=1)
     keys = e[:, 0].astype(np.int64) * n + e[:, 1]
     uniq, counts = np.unique(keys, return_counts=True)
@@ -166,11 +208,10 @@ def border_vertices(faces, n):
     return mask
 
 
+# Among the vertices in idx, returns a boolean mask selecting the piece that is
+# connected through mesh edges and has the largest surface area. This removes small
+# islands that a region grow may have leaked onto (e.g. a neighbouring tooth).
 def largest_component(idx, edges, areas, n):
-    """
-    Boolean mask over idx: the mesh-connected piece (through mesh edges) with the largest
-    surface area. Removes separate blobs that were grown onto neighbouring teeth.
-    """
     local = np.full(n, -1, dtype=np.int64)
     local[idx] = np.arange(len(idx))
     sel = (local[edges[:, 0]] >= 0) & (local[edges[:, 1]] >= 0)
@@ -184,27 +225,35 @@ def largest_component(idx, edges, areas, n):
     return lab == int(size.argmax())
 
 
+# Estimates the arch geometry from the point cloud: the occlusal axis (the direction of
+# smallest spread, i.e. the tooth height direction) and the arch centre (median point).
 def arch_geometry(points):
-    """Occlusal axis (smallest-variance PCA axis) and arch centre (median)."""
     centre = points.mean(axis=0)
     cov = (points - centre).T @ (points - centre) / len(points)
     _, vecs = np.linalg.eigh(cov)
     return vecs[:, 0], np.median(points, axis=0)
 
 
+# For each point, returns the unit vector from the arch centre to that point projected
+# onto the plane perpendicular to the occlusal axis, and the corresponding radius. This
+# is the "outward" direction used to test whether a normal faces the buccal side.
 def radial_directions(points, occlusal, mid):
-    """Unit vectors from the arch centre, perpendicular to the occlusal axis."""
     v = points - mid
     v = v - np.outer(v @ occlusal, occlusal)
     radius = np.linalg.norm(v, axis=1)
     return v / (radius[:, None] + 1e-9), radius
 
 
+# Projects the normals onto the plane perpendicular to the occlusal axis and returns the
+# dot product with the radial directions. Positive = facing outward (buccal), negative =
+# facing inward (lingual) or up/down along the occlusal axis.
 def flat_dot(normals, radial, occlusal):
     flat = normals - np.outer(normals @ occlusal, occlusal)
     return np.einsum("ij,ij->i", flat, radial)
 
 
+# Builds two orthonormal vectors that span the plane perpendicular to n. Used to express
+# nearby points in a local 2D frame before fitting a quadric surface.
 def tangent_frame(n):
     helper = np.array([1.0, 0, 0]) if abs(
         n[0]) < 0.9 else np.array([0, 1.0, 0])
@@ -213,17 +262,18 @@ def tangent_frame(n):
     return e1, np.cross(n, e1)
 
 
+# Design matrix of a general quadric surface w = a*u^2 + b*u*v + c*v^2 + d*u + e*v + f.
+# Each row corresponds to one sample point and has the six basis values evaluated there.
 def design_matrix(u, v):
     return np.stack([u * u, u * v, v * v, u, v, np.ones_like(u)], axis=1)
 
 
+# Fits a quadric surface to the samples and removes outliers iteratively with a symmetric
+# trimming rule: a residual is kept when |res| < max(k * sigma, floor). The trimming is
+# symmetric on purpose, because trimming only the high side would bias the surface
+# downwards at the noise level. Returns (coef, rms of kept residuals) or None if too few
+# points survive.
 def fit_quadric_robust(u, v, w, passes=3, k=3.0, floor=0.06):
-    """
-    Fit w = a u^2 + b uv + c v^2 + d u + e v + f with symmetric trimming
-    (|res| < max(k sigma, floor)). Symmetric on purpose: one-sided trimming at the noise
-    level sinks the surface.
-    Returns (coef, rms of kept residuals) or None.
-    """
     A = design_matrix(u, v)
     keep = np.ones(len(u), dtype=bool)
     for _ in range(passes):
@@ -239,14 +289,12 @@ def fit_quadric_robust(u, v, w, passes=3, k=3.0, floor=0.06):
     return coef, float(np.sqrt(np.mean(res[keep] ** 2)))
 
 
+# Returns the attachment centres sorted along the dental arch. Angles are measured around
+# the centroid in the plane perpendicular to the occlusal axis, and the sequence starts
+# just after the largest angular gap (the opening of the U-shaped arch). The direction is
+# chosen so the first attachment is at the end with the smaller lateral coordinate.
+# reverse=True flips the final order.
 def arch_order(centres, occlusal, reverse=False):
-    """
-    Indices that sort attachment centres along the arch.
-    Angles are measured around the centroid in the plane perpendicular to the occlusal axis;
-    the sequence starts after the largest angular gap (the arch opening). Direction: the
-    first attachment is at the end with the smaller coordinate along the lateral axis (the
-    in-plane axis with the larger spread, sign chosen so its largest component is positive).
-    """
     n = len(centres)
     if n < 3:
         return np.arange(n)[::-1] if reverse else np.arange(n)
@@ -267,8 +315,11 @@ def arch_order(centres, occlusal, reverse=False):
     return order[::-1] if reverse else order
 
 
+# Interpolates the stage-1 height (defined on working points) back to every native mesh
+# vertex using the 4 nearest working points, then colors the mesh: red where the surface
+# is above the fitted base and blue where it is below. Used only for the --debug and
+# --show heat visualization.
 def height_map_mesh(mesh, h, ok, dist4, idx4):
-    """Stage-1 h interpolated to the native vertices: red = above base, blue = below."""
     wgt = 1.0 / (dist4 + 1e-6)
     wgt /= wgt.sum(axis=1, keepdims=True)
     x = np.clip((np.where(ok, h, 0.0)[idx4] * wgt).sum(axis=1) / 0.4, -1, 1)
@@ -277,11 +328,14 @@ def height_map_mesh(mesh, h, ok, dist4, idx4):
 
 
 # ---- stage 1 -------------------------------------------------------------------------
+
+# Runs the annulus fit for every point listed in query_idx. For each point, gathers the
+# ring of neighbours between ann_in and ann_out whose normals agree with the centre
+# normal, checks that the ring covers enough of the 8 angular sectors, and fits a
+# quadric surface. If the fit is accepted, the height of the point above that surface is
+# stored. Returns three arrays over all working points: the height h, a boolean mask ok
+# of accepted fits, and the fitted base normal bn at each accepted point.
 def annulus_height(pts, nrm, query_idx, a):
-    """
-    h[i] = height of point i above a quadric fitted to its annulus (a.ann_in..a.ann_out).
-    Returns h, ok (fit accepted), base_normal.
-    """
     tree = cKDTree(pts)
     neigh = tree.query_ball_point(pts[query_idx], r=a.ann_out, workers=-1)
     h = np.zeros(len(pts))
@@ -310,7 +364,8 @@ def annulus_height(pts, nrm, query_idx, a):
         if rms > a.max_rms:
             continue
         h[i] = -coef[5]
-        # normal of the base surface at the point
+        # Rotate the reference normal by the fitted slopes so it describes the base
+        # surface orientation, not the raw input normal.
         b = n - coef[3] * e1 - coef[4] * e2
         bn[i] = b / np.linalg.norm(b)
         ok[i] = True
@@ -318,12 +373,16 @@ def annulus_height(pts, nrm, query_idx, a):
 
 
 # ---- stage 2 -------------------------------------------------------------------------
+
+# Fits the base surface of a single attachment on the native vertices and grows the
+# attachment region above it. Starting from a small disk around the seed points, it
+# repeatedly (a) fits a quadric to the thin ring just outside the current region and
+# (b) expands the region to nearby vertices that are at least edge_height above that
+# base, until the region stops changing or REFINE_ITERS is reached. Returns a dict with
+# the region vertex indices, their heights above the last fitted base, the ring rms and
+# the ring size, or None if no clean ring could be fitted.
 def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts,
                    edge_height=EDGE_HEIGHT, ring_in=RING_IN):
-    """
-    Ring-based base surface + region growing on native vertices. Returns dict or None.
-    The returned h is the height above the LAST ring fit (the base surface of this attachment).
-    """
     patch = np.asarray(vtree.query_ball_point(
         centre, r=PATCH_RADIUS), dtype=np.int64)
     if len(patch) < 100:
@@ -339,6 +398,9 @@ def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts,
     if not region.any():
         return None
 
+    # Fits a quadric to the ring (vertices between ring_in and ring_out from the current
+    # region, with well-aligned normals). Returns the distance of every patch vertex to
+    # the region, their residuals to the fitted base, the ring rms, and the ring size.
     def fit_ring(reg):
         d = cKDTree(P[reg]).query(P)[0]
         ring = (d >= ring_in) & (d <= RING_OUT) & normal_ok
@@ -368,11 +430,13 @@ def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts,
     return dict(idx=patch[region], h=h[region], rms=rms, n_ring=n_ring)
 
 
+# Runs stage 2 for one seed cluster, then cleans up the grown region: it applies a
+# relative height cut (removing the low foot of the attachment) and keeps only the
+# largest mesh-connected piece (removing any leaked islands). Finally it builds a
+# candidate dict holding the region indices, centre, area, height statistics and a QC
+# flag. Returns (candidate dict, "") on success or (None, reason) when the region is
+# empty or too small.
 def grow_candidate(mem, dpts, bn, ctx, args):
-    """
-    Stage 2 + cleanup for one seed cluster (member indices into the working points).
-    Returns (candidate dict, "") or (None, reason).
-    """
     points, normals, vtree, areas, edges = ctx
     centre = dpts[mem].mean(axis=0)
     n_ref = bn[mem].mean(axis=0)
@@ -382,7 +446,7 @@ def grow_candidate(mem, dpts, bn, ctx, args):
     if res is None:
         return None, "refinement failed (no clean ring)"
     idx, hh = res["idx"], res["h"]
-    # cleanup (selection only): relative height cut, then the largest connected piece
+    # Cleanup is only for selection; the stored heights come from the ring fit itself.
     n_before = len(idx)
     cut = hh >= max(args.edge_height, args.edge_rel *
                     float(np.percentile(hh, 95)))
@@ -403,8 +467,11 @@ def grow_candidate(mem, dpts, bn, ctx, args):
     return cand, ""
 
 
+# Checks a candidate against the attachments already accepted and returns the list of
+# rejection reasons (empty list = accept). It rejects when the candidate overlaps a kept
+# one, sits too close to a kept centre, or has an area or height outside the allowed
+# range. Keeping the order of checks fixed makes the decision fully deterministic.
 def gate_reasons(c, kept, taken, args):
-    """Reasons to reject a candidate given the attachments kept so far (empty = accept)."""
     reasons = []
     if taken[c["idx"]].mean() > 0.3:
         reasons.append("duplicate of a kept attachment")
@@ -422,13 +489,16 @@ def gate_reasons(c, kept, taken, args):
     return reasons
 
 
+# Returns a compact human-readable summary of a candidate, used in log lines.
 def describe(c):
     return (f"area={c['area']:5.2f} mm2 h95={c['h95']:.2f} h_top={c['h_top']:.2f} "
             f"ring_rms={c['rms']:.3f} n_ring={c['n_ring']} trim={c['trim']:.0f}%")
 
 
+# Takes a seed cluster through the whole evaluation: grows it, builds a tag describing
+# it, and checks it against the candidates kept so far. Returns (tag, candidate or None,
+# list of rejection reasons); the reasons are empty when the candidate is accepted.
 def evaluate_cluster(seed_area, mem, dpts, bn, h, ctx, kept, taken, args):
-    """Returns (tag, candidate or None, list of rejection reasons)."""
     centre = dpts[mem].mean(axis=0)
     tag = (f"seed_area={seed_area:5.2f} h_seed_max={h[mem].max():.2f} "
            f"at {np.round(centre, 1)}")
@@ -439,17 +509,21 @@ def evaluate_cluster(seed_area, mem, dpts, bn, h, ctx, kept, taken, args):
     return tag, c, gate_reasons(c, kept, taken, args)
 
 
+# Prints a single [skip] line in the log for a rejected seed cluster, including the
+# candidate summary (when available) and the reasons it was rejected.
 def report_skip(tag, c, reasons):
     info = f" | {describe(c)}" if c is not None else ""
     print(f"  [skip] {tag}{info} | {'; '.join(reasons)}")
 
 
 # ---- viewer --------------------------------------------------------------------------
+
+# Opens a viewer showing the segmented mesh together with, for every attachment, a black
+# leader line drawn outward from its centre and its numeric id at the tip. A blue-to-red
+# line joins the tips in id order so the user can verify the arch ordering at a glance.
+# If the installed Open3D build does not support 3D text labels, it falls back to drawing
+# only the lines.
 def show_ids(seg, rows):
-    """
-    Segmented mesh + for every attachment a black leader line (outward) with its id at the
-    tip. A blue -> red line joins the tips in id order (blue = first).
-    """
     cen = np.array([[r["cx"], r["cy"], r["cz"]] for r in rows])
     nrm = np.array([[r["nx"], r["ny"], r["nz"]] for r in rows])
     tips = cen + LEADER_LENGTH * nrm
@@ -596,7 +670,7 @@ def main(args):
               f"(no free slot, expected count {args.expected_count})")
     elif weak:
         print(f"  {slots} free slot(s): checking {len(weak)} smaller seed clusters "
-              f"(ring_rms <= {QC_MAX_RING_RMS} required)")
+              f"(ring_rms <= QC_MAX_RING_RMS required)")
         pool = []
         for seed_area, mem in weak:
             tag, c, reasons = evaluate_cluster(seed_area, mem, dpts, bn, h, ctx,
