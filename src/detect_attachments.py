@@ -1,3 +1,6 @@
+# src/detect_attachments.py
+
+
 """
 Automatic attachment detection on one scan (T1, T2 or T1_aligned).
 

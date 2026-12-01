@@ -1,3 +1,5 @@
+# src/align.py
+
 """
 Rigid alignment of T1 onto T2 (T2 fixed): hand-picked point pairs, then robust
 point-to-plane ICP.
