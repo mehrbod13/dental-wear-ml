@@ -1,3 +1,5 @@
+# src/align.py
+
 """
 Rigid alignment of T1 onto T2 (T2 fixed): hand-picked point pairs, then robust
 point-to-plane ICP.
@@ -17,12 +19,11 @@ import open3d as o3d
 from config import DATA_DIR, PROCESSED_DIR
 from detect_attachments import GRAY, load_mesh
 
-# mm
+# All lengths in millimetres
 MIN_PAIRS = 4
 SAMPLE_POINTS = 100_000
 NORMAL_RADIUS = 0.75
-# (max correspondence, Tukey cut-off)
-STAGES = ((3.0, 1.0), (1.0, 0.3), (0.3, 0.1))
+STAGES = ((3.0, 1.0), (1.0, 0.3), (0.3, 0.1))  # (max correspondence, Tukey cut-off)
 PICK_RMSE_WARN = 1.0
 FITNESS_WARN = 0.5
 COLLINEAR_RATIO = 0.05
@@ -31,25 +32,28 @@ HEATMAP_MAX = 0.3
 SEED = 0
 VIEW_FRONT = (0.0, 0.0, 1.0)  # buccal view, +y (gingiva) up
 VIEW_UP = (0.0, 1.0, 0.0)
-# sphere drawn at every picked vertex
 PICK_MARKER_RADIUS = 0.7
 PICK_MARKER_COLOR = (0.1, 0.9, 0.2)
 PICK_FOV = 60.0  # vertical field of view of the pick window, degrees
 
 
+# Returns the path where the saved 4x4 transform for a sample is stored.
 def transform_path(sample):
     return PROCESSED_DIR / str(sample) / "T1_to_T2.npy"
 
 
+# Returns the path of the aligned T1 mesh for a sample.
 def aligned_path(sample):
     return PROCESSED_DIR / str(sample) / "T1_aligned.stl"
 
 
+# Loads the T1 and T2 meshes for a sample from data/<sample>/.
 def load_scans(sample):
     d = DATA_DIR / str(sample)
     return load_mesh(d / "T1.stl"), load_mesh(d / "T2.stl")
 
 
+# Loads the saved 4x4 transform for a sample; raises if align.py was not run.
 def load_transform(sample):
     p = transform_path(sample)
     if not p.exists():
@@ -57,6 +61,7 @@ def load_transform(sample):
     return np.load(p)
 
 
+# Applies a 4x4 homogeneous transform to an (N, 3) array of points.
 def apply_transform(points, T):
     return np.asarray(points) @ T[:3, :3].T + T[:3, 3]
 
@@ -64,8 +69,8 @@ def apply_transform(points, T):
 _GUI_READY = False
 
 
+# Returns the global Open3D gui.Application, initializing it exactly once.
 def gui_application():
-    """gui.Application, initialized once per process."""
     global _GUI_READY
     app = o3d.visualization.gui.Application.instance
     if not _GUI_READY:
@@ -74,8 +79,8 @@ def gui_application():
     return app
 
 
+# Maps pixel (x, y) to a mesh vertex via raycast; returns the nearest vertex or None.
 def picked_vertex(camera, raycast, faces, points, x, y, size):
-    """Nearest mesh vertex to the surface point under pixel (x, y), or None."""
     inv = np.linalg.inv(np.asarray(camera.get_view_matrix(), dtype=float))
     half_h = np.tan(np.radians(PICK_FOV / 2))
     half_w = half_h * size[0] / size[1]
@@ -93,9 +98,8 @@ def picked_vertex(camera, raycast, faces, points, x, y, size):
     return int(tri[np.argmin(np.linalg.norm(points[tri] - hit, axis=1))])
 
 
+# Sets up world-fixed key/fill/rim lights so the surface is not washed out.
 def scene_lights(fs):
-    # the default lighting profile is ambient-heavy and looks washed out;
-    # world-fixed key/fill/rim lights keep the surface crisp
     fs.enable_indirect_light(True)
     fs.set_indirect_light_intensity(10000.0)
     white = np.array([1.0, 1.0, 1.0], np.float32)
@@ -107,6 +111,7 @@ def scene_lights(fs):
         "rim", white, np.array([0.0, 0.8, -0.4], np.float32), 15000.0, False)
 
 
+# Frames the camera on the given meshes from the front view.
 def fit_camera(scene_widget, geoms):
     pts = np.vstack([np.asarray(g.vertices) for g in geoms])
     bounds = o3d.geometry.AxisAlignedBoundingBox(pts.min(0), pts.max(0))
@@ -119,8 +124,8 @@ def fit_camera(scene_widget, geoms):
                          np.asarray(VIEW_UP, dtype=np.float32))
 
 
+# Shows the given meshes in an Open3D window; Q/Enter/close finishes.
 def gui_show(geoms, title):
-    """Show (vertex-colored) meshes in a gui window; Q/Enter/close finishes."""
     gui = o3d.visualization.gui
     rendering = o3d.visualization.rendering
     app = gui_application()
@@ -151,12 +156,9 @@ def gui_show(geoms, title):
     app.run()
 
 
+# Interactive vertex picker: Shift+click add, Shift+right-click remove, Q/Enter finish.
+# Returns the picked vertices in click order as an (N, 3) float array.
 def pick_points(mesh, title, n_required=None, min_pairs=MIN_PAIRS):
-    """
-    Pick vertices on the solid mesh: Shift + left click adds one, Shift + right click
-    removes the last one, Q or Enter finishes. Every pick is drawn as a small sphere.
-    Returns the picked vertices in click order.
-    """
     gui = o3d.visualization.gui
     rendering = o3d.visualization.rendering
     points = np.asarray(mesh.vertices)
@@ -231,7 +233,8 @@ def pick_points(mesh, title, n_required=None, min_pairs=MIN_PAIRS):
                 return gui.Widget.EventCallbackResult.HANDLED
             if event.type == gui.MouseEvent.Type.BUTTON_UP and press:
                 x0, y0 = press.pop()
-                if abs(event.x - x0) + abs(event.y - y0) <= 4:  # a click, not a drag
+                # <= 4 px movement is treated as a click, not a drag
+                if abs(event.x - x0) + abs(event.y - y0) <= 4:
                     f = scene_widget.frame
                     i = picked_vertex(scene_widget.scene.camera, raycast, faces,
                                       points, event.x, event.y,
@@ -259,8 +262,8 @@ def pick_points(mesh, title, n_required=None, min_pairs=MIN_PAIRS):
               f"{need}; pick again")
 
 
+# Least-squares rigid 4x4 transform mapping src[i] -> dst[i] (Kabsch).
 def kabsch(src, dst):
-    """Least-squares rigid 4x4 transform with src[i] -> dst[i]."""
     src, dst = np.asarray(src, float), np.asarray(dst, float)
     sc, dc = src.mean(axis=0), dst.mean(axis=0)
     s = np.linalg.svd(src - sc, compute_uv=False)
@@ -274,8 +277,8 @@ def kabsch(src, dst):
     return T
 
 
+# Computes Kabsch on the picked pairs and returns (T, rmse in mm).
 def initial_transform(p1, p2):
-    """Kabsch on picks. Returns (T, rmse)."""
     T = kabsch(p1, p2)
     res = np.linalg.norm(apply_transform(p1, T) - p2, axis=1)
     rmse = float(np.sqrt(np.mean(res ** 2)))
@@ -284,8 +287,8 @@ def initial_transform(p1, p2):
     return T, rmse
 
 
+# Coarse-to-fine robust point-to-plane ICP; returns (T, fitness, inlier_rmse).
 def refine_icp(src_mesh, dst_mesh, T_init, stages=STAGES, seed=SEED):
-    """Coarse-to-fine robust point-to-plane ICP. Returns (T, fitness, inlier rmse)."""
     reg = o3d.pipelines.registration
     if hasattr(o3d.utility, "random"):
         o3d.utility.random.seed(seed)
@@ -304,16 +307,16 @@ def refine_icp(src_mesh, dst_mesh, T_init, stages=STAGES, seed=SEED):
     return T, float(r.fitness), float(r.inlier_rmse)
 
 
+# Unsigned distance (mm) of each aligned T1 vertex to the T2 surface.
 def distance_map(t1, t2, T):
-    """Unsigned distance (mm) of each aligned T1 vertex to the T2 surface."""
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(t2))
     q = o3d.core.Tensor(apply_transform(t1.vertices, T).astype(np.float32))
     return scene.compute_distance(q).numpy()
 
 
+# Rotation and distance statistics on shared geometry (< OVERLAP_MM).
 def alignment_quality(T, dist):
-    """Rotation and distance statistics on shared geometry (< OVERLAP_MM)."""
     shared = dist[dist < OVERLAP_MM]
     angle = np.degrees(
         np.arccos(np.clip((np.trace(T[:3, :3]) - 1) / 2, -1, 1)))
@@ -326,6 +329,7 @@ def alignment_quality(T, dist):
     return q
 
 
+# Formats an alignment-quality dict for printing; warns when alignment failed.
 def format_quality(q):
     if "median_mm" not in q:
         return "[!] no shared geometry: alignment failed"
@@ -334,6 +338,7 @@ def format_quality(q):
             f"<0.1 mm {q['below_010_pct']:.1f} %")
 
 
+# Shows aligned T1 over T2 either as an overlay or as a distance heatmap.
 def show(t1, t2, T, dist, mode):
     a = o3d.geometry.TriangleMesh(t1)
     a.transform(T)
@@ -349,11 +354,8 @@ def show(t1, t2, T, dist, mode):
         gui_show([a, b], "T1 (orange) / T2 (blue)")
 
 
-def align_sample(sample, force=True, show_mode="overlay"):
-    """
-    Align one sample and save the result. With force=False an existing transform is
-    reused (no picking). show_mode: "overlay", "heatmap" or None. Returns (T, quality).
-    """
+# Aligns one sample and saves the result; returns (T, quality dict).
+def run(sample, force=True, show_mode="overlay"):
     sample = str(sample)
     t1, t2 = load_scans(sample)
     if not force and transform_path(sample).exists():
@@ -392,8 +394,8 @@ def main():
     args = ap.parse_args()
     if args.check:
         load_transform(args.sample)  # fail early instead of starting to pick
-    align_sample(args.sample, force=not args.check,
-                 show_mode=None if args.show == "none" else args.show)
+    run(args.sample, force=not args.check,
+        show_mode=None if args.show == "none" else args.show)
 
 
 if __name__ == "__main__":

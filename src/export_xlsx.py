@@ -1,3 +1,5 @@
+# src/export_xlsx.py
+
 """
 One xlsx with all samples, in the layout of the thesis table.
 
@@ -37,6 +39,7 @@ FAIL_MAP = {"a": "ادهزیو", "adhesive": "ادهزیو",
             "m": "مختلط", "mixed": "مختلط"}
 
 
+# Converts x to float, or None on failure.
 def num(x):
     try:
         return float(x)
@@ -44,6 +47,7 @@ def num(x):
         return None
 
 
+# Returns a CSV file as a list of dicts; [] if the file does not exist.
 def read_csv(path):
     if not path.exists():
         return []
@@ -51,8 +55,8 @@ def read_csv(path):
         return list(csv.DictReader(f))
 
 
+# Loads manual_all.xlsx/csv into {(sample, tooth): {...}}; {} if no file exists.
 def load_manual():
-    """Optional. Returns {(sample, tooth): {...}} or {} if no manual file exists."""
     xlsx, csvp = DATA_DIR / "manual_all.xlsx", DATA_DIR / "manual_all.csv"
     if xlsx.exists():
         ws = load_workbook(xlsx, data_only=True).active
@@ -100,7 +104,8 @@ def load_manual():
     return out
 
 
-def main(args):
+# Builds results_all_samples.xlsx from the per-sample volumes.csv files; returns its path.
+def run(samples):
     manual = load_manual()
     if not manual:
         print(
@@ -111,7 +116,7 @@ def main(args):
     ws.title = "All samples"
     thin = Side(style="thin", color="BBBBBB")
     r = 1
-    for s in args.samples:
+    for s in samples:
         vols = {int(v["id"]) + 1: v
                 for v in read_csv(PROCESSED_DIR / s / "volumes.csv")}
         if not vols:
@@ -171,6 +176,11 @@ def main(args):
     dst = PROCESSED_DIR / "results_all_samples.xlsx"
     wb.save(dst)
     print(f"Saved {dst}")
+    return dst
+
+
+def main(args):
+    run(args.samples)
 
 
 if __name__ == "__main__":
