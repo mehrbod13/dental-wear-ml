@@ -17,8 +17,8 @@ from detect_attachments import SCANS
 EXCLUDED = {}
 
 
+# Returns sorted sample folder names under DATA_DIR, skipping EXCLUDED.
 def discover_samples():
-    """Return sorted sample folder names under DATA_DIR (excluding EXCLUDED dict)."""
     found = [
         d.name for d in DATA_DIR.iterdir()
         if d.is_dir() and d != PROCESSED_DIR and d.name not in EXCLUDED
@@ -27,10 +27,28 @@ def discover_samples():
     return sorted(found, key=lambda s: (not s.isdigit(), int(s) if s.isdigit() else 0, s))
 
 
+# Runs one pipeline script as a subprocess and echoes the command line.
 def run(script, *a):
     cmd = [sys.executable, str(SRC_DIR / script), *a]
     print("\n>", " ".join(cmd[1:]))
     subprocess.run(cmd, check=False)
+
+
+# Runs detect -> measure -> export for every sample; returns the processed samples.
+def run_all(samples, reverse=False):
+    if not samples:
+        raise SystemExit(f"No sample folders found in {DATA_DIR}")
+    detect_flags = ["--reverse"] if reverse else []
+    for s in samples:
+        for scan in SCANS:
+            # no stale files
+            (PROCESSED_DIR / s /
+             f"{scan}_attachments.csv").unlink(missing_ok=True)
+            run("detect_attachments.py", "--sample",
+                s, "--scan", scan, "--show", "none", *detect_flags)
+        run("measure_volume.py", "--sample", s)
+    run("export_xlsx.py", "--samples", *samples)
+    return samples
 
 
 def main():
@@ -43,23 +61,9 @@ def main():
     args = ap.parse_args()
 
     samples = discover_samples() if args.all else args.samples
-    if not samples:
-        raise SystemExit(f"No sample folders found in {DATA_DIR}")
     if args.all:
         print(f"Discovered samples: {' '.join(samples)}")
-
-    detect_flags = ["--reverse"] if args.reverse else []
-
-    for s in samples:
-        for scan in SCANS:
-            # no stale files
-            (PROCESSED_DIR / s /
-             f"{scan}_attachments.csv").unlink(missing_ok=True)
-            run("detect_attachments.py", "--sample",
-                s, "--scan", scan, "--show", "none", *detect_flags)
-        run("measure_volume.py", "--sample", s)
-
-    run("export_xlsx.py", "--samples", *samples)
+    run_all(samples, reverse=args.reverse)
 
 
 if __name__ == "__main__":
