@@ -117,7 +117,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 from align import load_transform, run as align_run
 from config import PROCESSED_DIR
-from detect_attachments import run as detect_run, SCANS
+from detect_attachments import run as detect_run, SCANS, FOOT_WIDTH
 from export_xlsx import run as export_run
 from measure_volume import run as measure_run
 from run_all import discover_samples
@@ -137,7 +137,7 @@ def resolve_samples(args):
 # Runs detect -> measure -> export for the given samples, in-process.
 # A failure in one scan only skips that scan (a warning is printed), mirroring
 # the original run_all.py behaviour of using check=False on subprocess calls.
-def run_pipeline(samples, reverse=False):
+def run_pipeline(samples, reverse=False, foot_width=FOOT_WIDTH):
     for s in samples:
         print(f"\n{'=' * 60}\n[sample {s}]\n{'=' * 60}")
         for scan in SCANS:
@@ -145,7 +145,8 @@ def run_pipeline(samples, reverse=False):
             # if this detection run fails.
             (PROCESSED_DIR / s / f"{scan}_attachments.csv").unlink(missing_ok=True)
             try:
-                detect_run(s, scan, reverse=reverse, show="none")
+                detect_run(s, scan, reverse=reverse, show="none",
+                           foot_width=foot_width)
             except SystemExit as e:
                 print(f"[!] {scan} skipped for sample {s}: {e}")
         measure_run(s)
@@ -161,7 +162,8 @@ def cmd_align(args):
 
 # Runs attachment detection on one scan of one sample.
 def cmd_detect(args):
-    detect_run(args.sample, args.scan, reverse=args.reverse, show=args.show)
+    detect_run(args.sample, args.scan, reverse=args.reverse, show=args.show,
+               foot_width=args.foot_width)
 
 
 # Measures volumes for one sample.
@@ -178,7 +180,7 @@ def cmd_export(args):
 # Full pipeline for a set of samples.
 def cmd_pipeline(args):
     samples = resolve_samples(args)
-    run_pipeline(samples, reverse=args.reverse)
+    run_pipeline(samples, reverse=args.reverse, foot_width=args.foot_width)
 
 
 # Same pipeline, but auto-discovers every sample under data/.
@@ -187,7 +189,7 @@ def cmd_all(args):
     if not samples:
         sys.exit("No sample folders found in data/")
     print(f"Discovered samples: {' '.join(samples)}")
-    run_pipeline(samples, reverse=args.reverse)
+    run_pipeline(samples, reverse=args.reverse, foot_width=args.foot_width)
 
 
 # Builds the CLI: one subcommand per stage, plus pipeline and all.
@@ -224,7 +226,9 @@ def build_parser():
                    help="which scan to process")
     p.add_argument("--reverse", action="store_true",
                    help="number attachments from the other end of the arch")
-    p.add_argument("--show", choices=["seg", "heat", "none"], default="seg",
+    p.add_argument("--foot-width", type=float, default=FOOT_WIDTH,
+                   help="the saved mask stays this close to the cleaned region (mm)")
+    p.add_argument("--show", choices=["seg", "none"], default="seg",
                    help="what to display after detection")
     p.set_defaults(func=cmd_detect)
 
@@ -251,6 +255,8 @@ def build_parser():
                    help="auto-discover every sample under data/")
     p.add_argument("--reverse", action="store_true",
                    help="number attachments from the other end of the arch")
+    p.add_argument("--foot-width", type=float, default=FOOT_WIDTH,
+                   help="the saved mask stays this close to the cleaned region (mm)")
     p.set_defaults(func=cmd_pipeline)
 
     # all
@@ -258,6 +264,8 @@ def build_parser():
         "all", help="Full pipeline on every sample in data/.")
     p.add_argument("--reverse", action="store_true",
                    help="number attachments from the other end of the arch")
+    p.add_argument("--foot-width", type=float, default=FOOT_WIDTH,
+                   help="the saved mask stays this close to the cleaned region (mm)")
     p.set_defaults(func=cmd_all)
 
     return ap

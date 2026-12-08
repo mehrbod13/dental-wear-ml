@@ -6,7 +6,9 @@ Phase 1 - Step 3a: volume of the detected attachments, for every detected scan
 
 This script does NOT fit any surface. The base surface of every attachment was fitted once
 by detect_attachments.py, which saved the height h of each attachment vertex above it.
-Here only the volume is integrated from those heights.
+Here only the volume is integrated from those heights. The saved mask runs down the wall to
+the rim (junction with the tooth) and its heights are measured against the base that the
+detector anchored on that rim, so the wall and the foot are part of the volume.
 
 Per attachment, per scan:
   volume = sum over mesh triangles whose three vertices are all in the attachment mask of
@@ -15,12 +17,13 @@ Per attachment, per scan:
   n_ref (nx, ny, nz) comes from <scan>_attachments.csv. Projected area (not surface area)
   means steep walls do not add extra volume.
 
-Known bias: triangles that touch the mask border are not counted, and the low foot of the
-attachment (below the detector's height cut) is outside the mask, so absolute volumes are
-slightly low. The same code is used for every scan.
+Known bias: triangles that touch the mask border are not counted, and the rim is cut where
+the wall fillet is still tilted (FOOT_TILT), which leaves a thin wedge above the tooth.
+The same code is used for every scan.
 
-Consistency check: h95 of the heights file must equal h95_mm in the CSV, otherwise the
-files come from different detection runs (yellow warning).
+Consistency check: the mask vertex count and the h95 of the heights file must equal
+n_vertices and h95_saved_mm in the CSV, otherwise the files come from different detection
+runs (yellow warning).
 
 Output: data/processed/<sample>/volumes.csv with columns id, <scan>_volume_mm3 for every
 scan that has an attachments CSV (e.g. T1_volume_mm3, T2_volume_mm3, T1_aligned_volume_mm3).
@@ -109,13 +112,16 @@ def measure_scan(sample, scan):
             warn(f"{scan} #{k}: empty mask or no heights -> volume left empty")
             result[k] = None
             continue
-        # Detect stale files: mask and h95 must match the CSV row.
+        # Detect stale files: mask and saved-mask h95 must match the CSV row.
         if res["n_mask_vertices"] != int(row["n_vertices"]):
             warn(f"{scan} #{k}: mask has {res['n_mask_vertices']} vertices, "
                  f"CSV says {row['n_vertices']} (files from different runs?)")
-        if abs(res["h95"] - float(row["h95_mm"])) > H95_TOL:
+        if "h95_saved_mm" not in row:
+            warn(f"{scan} #{k}: CSV has no h95_saved_mm (written by an older detector); "
+                 f"rerun detect_attachments.py")
+        elif abs(res["h95"] - float(row["h95_saved_mm"])) > H95_TOL:
             warn(f"{scan} #{k}: h95 from heights {res['h95']:.4f} != CSV "
-                 f"{float(row['h95_mm']):.4f} (files from different runs?)")
+                 f"{float(row['h95_saved_mm']):.4f} (files from different runs?)")
         print(f"{k:3d}  {row['qc_flag']:5s}  {res['area_proj']:8.2f}  {res['mean_h']:6.3f}  "
               f"{res['volume']:6.2f}  {res['h95']:5.2f}")
         result[k] = res["volume"]
