@@ -84,15 +84,18 @@ POLAR_BINS = 72           # 5 degree bins of the polar outline filter
 POLAR_WINDOW = 5          # median window (bins) that removes protrusions
 GUARD_H = 0.15            # stage-1 field below this = tooth, when the surface is flat
 
-# Rim-anchored base of the saved mask
-RIM_IN = 0.05             # band of tooth surface just outside the rim
-RIM_OUT = 0.35
-RIM_TILT = 20.0           # keeps wall and composite flash out of the band
-RIM_MIN_POINTS = 60
-RIM_MIN_SECTORS = 5
-RIM_MAX_RMS = 0.12        # a worse fit is not a tooth surface; keep the previous base
-RIM_ITERS = 3
+# Plane-stabilised base of the saved mask
+BASE_BAND_IN = 0.10      # band of tooth surface just outside the rim
+BASE_BAND_OUT = 0.60
+BASE_BAND_SCALES = (1.0, 2.0, 3.0)
+BASE_BAND_TILT = 20.0    # keeps wall and composite flash out of the band
+BASE_MIN_POINTS = 30
+BASE_MIN_SECTORS = 5
+BASE_SLOPE_MAX = 0.15    # mm/mm bound on the plane correction
+BASE_ITERS = 3
 RIM_BELOW = 0.5           # mask vertices further below the base are a foreign surface
+MASK_MAJORITY_ROUNDS = 2  # mesh majority filter over the saved mask
+MASK_CORE_COVER = 0.95    # fallback to the cleaned region below this core coverage
 
 # Acceptance gates
 MIN_AREA = 2.0
@@ -300,6 +303,12 @@ def stage1_on_vertices(points, dpts, h, ok):
 
 # Grows the region above a repeatedly re-fitted ring base. Returns the region, the whole
 # patch with its heights above the last fit, and the quadric of that fit.
+#
+# The refit can walk away from the tooth: the grown region pushes the ring outward, the
+# new base can sink, and more of the surrounding tooth then looks elevated. When that
+# feedback takes a clean initial ring (rms within QC) past the QC limit, the candidate is
+# rebuilt from the initial ring with a fixed base. A bad initial ring is left alone: using
+# it would only replace one poor base with another and can under-segment the attachment.
 def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts):
     patch = np.asarray(vtree.query_ball_point(centre, r=PATCH_RADIUS), dtype=np.int64)
     if len(patch) < 100:
@@ -325,10 +334,11 @@ def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts):
             return None
         return d, w - A @ fit[0], fit[1], fit[0]
 
+    res = fit_ring(region)
+    if res is None:
+        return None
+    init = res
     for _ in range(REFINE_ITERS):
-        res = fit_ring(region)
-        if res is None:
-            break
         d, h = res[0], res[1]
         new = (d <= GROW_STEP) & near_c & (h >= EDGE_HEIGHT)
         if not new.any():
@@ -337,10 +347,29 @@ def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts):
         region = new
         if done:
             break
-    res = fit_ring(region)
-    if res is None:
+        res = fit_ring(region)
+        if res is None:
+            break
+    final = fit_ring(region)
+    if final is None:
         return None
-    _, h, rms, coef = res
+    _, h, rms, coef = final
+
+    if init[2] <= QC_MAX_RING_RMS < rms:
+        print(f"  [base fallback] ring rms {init[2]:.3f} -> {rms:.3f} "
+              f"at {np.round(centre, 1)}; using the initial fit")
+        d, h, rms, coef = init
+        region = (cKDTree(seed_pts).query(P)[0] <= SEED_RADIUS) & near_c
+        for _ in range(2 * REFINE_ITERS):
+            d = cKDTree(P[region]).query(P)[0]
+            new = (d <= GROW_STEP) & near_c & (h >= EDGE_HEIGHT)
+            if not new.any():
+                break
+            done = np.array_equal(new, region)
+            region = new
+            if done:
+                break
+
     return dict(idx=patch[region], h=h[region], rms=rms,
                 patch=patch, patch_h=h, coef=coef, centre=centre)
 
@@ -416,16 +445,59 @@ def polar_outline(uv, sel):
     return sel & (r <= rho[b] + 0.05)
 
 
-# Attachment down to its rim, on a base anchored on that rim.
+# Plane a + b u + c v through the band residuals, MAD-trimmed, slope bounded.
+def fit_plane_robust(band_u, band_v, band_r, passes=3, k=3.0, floor=0.05):
+    if len(band_r) < 12:
+        return None
+    Au = np.stack([np.ones_like(band_u), band_u, band_v], axis=1)
+    keep = np.ones(len(band_r), dtype=bool)
+    abc = np.zeros(3)
+    for _ in range(passes):
+        if keep.sum() < 12:
+            return None
+        abc = np.linalg.lstsq(Au[keep], band_r[keep], rcond=None)[0]
+        res = band_r - Au @ abc
+        med = np.median(res[keep])
+        sigma = 1.4826 * np.median(np.abs(res[keep] - med))
+        keep = np.abs(res - med) < max(k * sigma, floor)
+    if abs(abc[1]) > BASE_SLOPE_MAX or abs(abc[2]) > BASE_SLOPE_MAX:
+        abc[1] = np.clip(abc[1], -BASE_SLOPE_MAX, BASE_SLOPE_MAX)
+        abc[2] = np.clip(abc[2], -BASE_SLOPE_MAX, BASE_SLOPE_MAX)
+        abc[0] = np.median(band_r - abc[1] * band_u - abc[2] * band_v)
+    rms = float(np.sqrt(np.mean((band_r - Au @ abc)[keep] ** 2)))
+    return abc, rms, int(keep.sum())
+
+
+# Unweighted adjacency of the patch; the graph itself is weighted by edge length.
+def binary_adjacency(adj):
+    B = (adj > 0).astype(np.float64)
+    deg = np.asarray(B.sum(axis=1)).ravel()
+    deg[deg == 0] = 1.0
+    return B, deg
+
+
+# A vertex stays in the mask when more than half of its mesh neighbours are in it; this
+# removes single-vertex spurs and thin needles that the tangent-plane outline cannot see.
+def majority_filter(sel, binary, rounds):
+    B, deg = binary
+    sel = sel.copy()
+    for _ in range(rounds):
+        sel = (B @ sel.astype(np.float64)) > 0.5 * deg
+    return sel
+
+
+# Attachment down to its rim, on a base anchored on the tooth around that rim.
 #
 # The ring fit of stage 2 is extrapolated under the attachment, so its heights are only
-# good to ~0.1 mm near the junction - too coarse to place the rim. The rim is therefore
+# good to ~0.1 mm near the junction - too coarse to place the rim, and its curvature
+# changes with the voxel grid the scan happens to land on. The footprint is therefore
 # taken from orientation (the wall is tilted against the base normal, the tooth is not),
-# the outline is regularised in the tangent plane, and the base is re-fitted on the band
-# of tooth surface immediately outside the rim. The stage-1 field guards against a biased
-# ring fit: where it says "tooth" and the surface is flat, the vertex is dropped.
+# the outline is regularised in the tangent plane, and the base is re-anchored on the band
+# of tooth surface just outside the rim with a slope-bounded plane. The stage-1 field
+# guards against a biased ring fit: where it says "tooth" and the surface is flat, the
+# vertex is dropped.
 #
-# Returns (vertex indices, heights above the anchored base, base quadric, its rms).
+# Returns (vertex indices, heights above the anchored base, stage-2 quadric, band rms).
 def saved_mask(points, normals, faces, edges, core, patch, patch_h, h1, coef, centre,
                n_ref):
     adj, loc = patch_graph(points, edges, patch)
@@ -433,13 +505,13 @@ def saved_mask(points, normals, faces, edges, core, patch, patch_h, h1, coef, ce
     rel = points[patch] - centre
     u, v, w = rel @ e1, rel @ e2, rel @ n_ref
     uv = np.stack([u, v], axis=1)
-    A = design_matrix(u, v)
     fu = 2 * coef[0] * u + coef[1] * v + coef[3]
     fv = coef[1] * u + 2 * coef[2] * v + coef[4]
     nb = n_ref - fu[:, None] * e1 - fv[:, None] * e2
     nb /= np.linalg.norm(nb, axis=1, keepdims=True)
+    # Sign-aware: a flipped or interior face must not pass as aligned.
     tilt = np.degrees(np.arccos(np.clip(
-        np.abs(np.einsum("ij,ij->i", normals[patch], nb)), 0.0, 1.0)))
+        np.einsum("ij,ij->i", normals[patch], nb), 0.0, 1.0)))
     tilt = smooth_field(adj, tilt, TILT_SMOOTH)
 
     near = cKDTree(points[core]).query(points[patch])[0] <= FOOT_WIDTH
@@ -453,37 +525,43 @@ def saved_mask(points, normals, faces, edges, core, patch, patch_h, h1, coef, ce
         foot = near & ~body & (tilt >= FOOT_TILT) & (h >= FOOT_MIN) & ~tooth
         return polar_outline(uv, smooth_outline(uv, body | foot, tri))
 
-    def refit(inside):
-        # The band widens until it holds enough tooth surface; a rim that runs into a
-        # crown edge leaves too little of it right next to the attachment.
-        d_rim = cKDTree(points[patch[inside]]).query(points[patch])[0]
-        for scale in (1.0, 2.0, 3.0):
-            band = (~inside) & (d_rim >= RIM_IN) & (d_rim <= RIM_OUT * scale) & (
-                tilt <= RIM_TILT)
-            if band.sum() < RIM_MIN_POINTS or len(
-                    np.unique(sector[band])) < RIM_MIN_SECTORS:
+    def base_fit(inside):
+        # Distances in the tangent plane: a fold of the mesh can be close in 3D.
+        d_rim = cKDTree(uv[inside]).query(uv)[0]
+        for scale in BASE_BAND_SCALES:
+            band = (d_rim >= BASE_BAND_IN) & (d_rim <= BASE_BAND_OUT * scale) & (
+                tilt <= BASE_BAND_TILT)
+            band &= ~((~np.isnan(h1)) & (h1 >= GUARD_H))
+            if band.sum() < BASE_MIN_POINTS or len(
+                    np.unique(sector[band])) < BASE_MIN_SECTORS:
                 continue
-            fit = fit_quadric_robust(u[band], v[band], w[band])
-            if fit is not None and fit[1] <= RIM_MAX_RMS:
+            fit = fit_plane_robust(u[band], v[band], patch_h[band])
+            if fit is not None:
                 return fit
         return None
 
     core_loc = np.isin(patch, core)
-    h, coef_new, rms = patch_h, coef, np.nan
-    for _ in range(RIM_ITERS):
-        fit = refit(selection(h))
+    abc, rms = np.zeros(3), np.nan
+    h = patch_h.copy()
+    for _ in range(BASE_ITERS):
+        fit = base_fit(selection(h))
         if fit is None:
             break
-        h_new = w - A @ fit[0]
-        # A low rim residual still allows a quadric that climbs under the attachment; such
-        # a base would swallow the attachment itself.
-        if np.median(h_new[core_loc]) < EDGE_HEIGHT:
-            break
-        coef_new, rms, h = fit[0], fit[1], h_new
-    sel = selection(h) & (h >= -RIM_BELOW)
+        abc, rms = fit[0], fit[1]
+        h = patch_h - (abc[0] + abc[1] * u + abc[2] * v)
+    # The level-set blur may grow past the foot allowance; near caps the saved mask.
+    sel = selection(h) & near & (h >= -RIM_BELOW)
+    sel = majority_filter(sel, binary_adjacency(adj), MASK_MAJORITY_ROUNDS)
     idx = np.where(sel)[0]
     keep = idx[component_containing(patch[idx], core, edges, len(points))]
-    return patch[keep], h[keep], coef_new, rms
+    cover = np.isin(core, patch[keep]).mean()
+    if cover + 1e-9 < MASK_CORE_COVER:
+        # The anchored base lost part of the attachment; do not extend a mask that
+        # no longer contains the cleaned region. Keep the cleaned region and flag it.
+        print(f"  [mask fallback] core coverage {cover:.2f} < {MASK_CORE_COVER} "
+              f"at {np.round(centre, 1)}; keeping the cleaned region")
+        return patch[core_loc], patch_h[core_loc], coef, np.nan
+    return patch[keep], h[keep], coef, rms
 
 
 # ---- candidate ------------------------------------------------------------------------
@@ -522,7 +600,8 @@ def grow_candidate(mem, dpts, bn, ctx, foot_width):
         n_occ=abs(float(n_ref @ occ)), rim_rms=rim_rms,
         mask_idx=mask_idx, mask_h=mask_h,
         h95_saved=float(np.percentile(mask_h, 95)),
-        qc="check" if (res["rms"] > QC_MAX_RING_RMS or area > QC_MAX_AREA) else "ok")
+        qc="check" if (res["rms"] > QC_MAX_RING_RMS or area > QC_MAX_AREA
+                       or (foot_width > 0 and not np.isfinite(rim_rms))) else "ok")
     return cand, ""
 
 

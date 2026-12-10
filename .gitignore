@@ -27,3 +27,6 @@ Thumbs.db
 
 # Open3D outputs 
 *.npy
+
+# Testing
+/tmp_validation
