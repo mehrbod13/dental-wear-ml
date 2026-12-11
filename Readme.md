@@ -76,7 +76,11 @@ dental-wear-ml/
 ├── requirements.txt
 └── src
     ├── align.py              # برای هم‌تراز کردن فایل های T1 و T2
-    └── detect_attachments.py # جداسازی اتچمنت‌ها
+    ├── detect_attachments.py # جداسازی اتچمنت‌ها
+    ├── graphcut_cluster.py   # بازجداسازی مرز اتچمنت‌ها با گراف-کات (نسخه‌ی جایگزین، اختیاری)
+    ├── measure_volume.py     # محاسبه‌ی حجم اتچمنت‌ها
+    ├── export_xlsx.py        # ساخت جدول اکسل نهایی
+    └── run_all.py            # اجرای زنجیره‌ی کامل
 ```
 
 ---
@@ -110,6 +114,20 @@ python src/detect_attachments.py --sample 1
 ```
 
 > برای اجرا هر مرحله ورودی --sample لازم است که شماره سمپل را مشخص می‌کند
+
+اجرای زنجیره‌ی کامل (تشخیص → اندازه‌گیری → اکسل) با گراف-کات اختیاری:
+
+```bash
+python main.py pipeline --samples 1 2 --cluster graphcut
+```
+
+با `--cluster graphcut` خروجی‌های گراف-کات در `data/processed/<sample>/graphcut/` نوشته می‌شوند (فایل‌های خط پایه دست‌نخورده می‌مانند) و اکسل جداگانه‌ی `results_all_samples_graphcut.xlsx` ساخته می‌شود. اجرای تک‌مرحله‌ای:
+
+```bash
+python src/graphcut_cluster.py --sample 2 --scan T2 --show none
+python src/measure_volume.py --sample 2 --source graphcut
+python src/export_xlsx.py --samples 2 --source graphcut
+```
 
 ---
 

@@ -119,6 +119,7 @@ from align import load_transform, run as align_run
 from config import PROCESSED_DIR
 from detect_attachments import run as detect_run, SCANS, FOOT_WIDTH
 from export_xlsx import run as export_run
+from graphcut_cluster import run as graphcut_run
 from measure_volume import run as measure_run
 from run_all import discover_samples
 
@@ -137,7 +138,7 @@ def resolve_samples(args):
 # Runs detect -> measure -> export for the given samples, in-process.
 # A failure in one scan only skips that scan (a warning is printed), mirroring
 # the original run_all.py behaviour of using check=False on subprocess calls.
-def run_pipeline(samples, reverse=False, foot_width=FOOT_WIDTH):
+def run_pipeline(samples, reverse=False, foot_width=FOOT_WIDTH, cluster=None):
     for s in samples:
         print(f"\n{'=' * 60}\n[sample {s}]\n{'=' * 60}")
         for scan in SCANS:
@@ -149,8 +150,22 @@ def run_pipeline(samples, reverse=False, foot_width=FOOT_WIDTH):
                            foot_width=foot_width)
             except SystemExit as e:
                 print(f"[!] {scan} skipped for sample {s}: {e}")
+            if cluster == "graphcut":
+                (PROCESSED_DIR / s / "graphcut" /
+                 f"{scan}_attachments.csv").unlink(missing_ok=True)
+                try:
+                    graphcut_run(s, scan, show="none")
+                except SystemExit as e:
+                    print(f"[!] graphcut {scan} skipped for sample {s}: {e}")
         measure_run(s)
+        if cluster == "graphcut":
+            try:
+                measure_run(s, source="graphcut")
+            except SystemExit as e:
+                print(f"[!] graphcut measure skipped for sample {s}: {e}")
     export_run(samples)
+    if cluster == "graphcut":
+        export_run(samples, source="graphcut")
 
 
 # Aligns T1 to T2 for one sample; --check reuses the saved transform.
@@ -168,19 +183,20 @@ def cmd_detect(args):
 
 # Measures volumes for one sample.
 def cmd_measure(args):
-    measure_run(args.sample)
+    measure_run(args.sample, source=args.source)
 
 
 # Builds the Excel from a list of samples.
 def cmd_export(args):
     samples = resolve_samples(args)
-    export_run(samples)
+    export_run(samples, source=args.source)
 
 
 # Full pipeline for a set of samples.
 def cmd_pipeline(args):
     samples = resolve_samples(args)
-    run_pipeline(samples, reverse=args.reverse, foot_width=args.foot_width)
+    run_pipeline(samples, reverse=args.reverse, foot_width=args.foot_width,
+                 cluster=args.cluster)
 
 
 # Same pipeline, but auto-discovers every sample under data/.
@@ -189,7 +205,8 @@ def cmd_all(args):
     if not samples:
         sys.exit("No sample folders found in data/")
     print(f"Discovered samples: {' '.join(samples)}")
-    run_pipeline(samples, reverse=args.reverse, foot_width=args.foot_width)
+    run_pipeline(samples, reverse=args.reverse, foot_width=args.foot_width,
+                 cluster=args.cluster)
 
 
 # Builds the CLI: one subcommand per stage, plus pipeline and all.
@@ -235,6 +252,8 @@ def build_parser():
     # measure
     p = sub.add_parser("measure", help="Measure volumes for one sample.")
     p.add_argument("--sample", required=True, help="Sample folder name, e.g. 2")
+    p.add_argument("--source", default=None,
+                   help="read artifacts from data/processed/<sample>/<source>/")
     p.set_defaults(func=cmd_measure)
 
     # export
@@ -243,6 +262,8 @@ def build_parser():
     g.add_argument("--samples", nargs="+", help="Sample folder names")
     g.add_argument("--all", action="store_true",
                    help="auto-discover every sample under data/")
+    p.add_argument("--source", default=None,
+                   help="read volumes from data/processed/<sample>/<source>/")
     p.set_defaults(func=cmd_export)
 
     # pipeline
@@ -257,6 +278,8 @@ def build_parser():
                    help="number attachments from the other end of the arch")
     p.add_argument("--foot-width", type=float, default=FOOT_WIDTH,
                    help="the saved mask stays this close to the cleaned region (mm)")
+    p.add_argument("--cluster", choices=["graphcut"], default=None,
+                   help="also re-segment with the graph-cut stage into graphcut/")
     p.set_defaults(func=cmd_pipeline)
 
     # all
@@ -266,6 +289,8 @@ def build_parser():
                    help="number attachments from the other end of the arch")
     p.add_argument("--foot-width", type=float, default=FOOT_WIDTH,
                    help="the saved mask stays this close to the cleaned region (mm)")
+    p.add_argument("--cluster", choices=["graphcut"], default=None,
+                   help="also re-segment with the graph-cut stage into graphcut/")
     p.set_defaults(func=cmd_all)
 
     return ap

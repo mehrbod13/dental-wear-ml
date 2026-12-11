@@ -105,7 +105,7 @@ def load_manual():
 
 
 # Builds results_all_samples.xlsx from the per-sample volumes.csv files; returns its path.
-def run(samples):
+def run(samples, source=None):
     manual = load_manual()
     if not manual:
         print(
@@ -117,8 +117,10 @@ def run(samples):
     thin = Side(style="thin", color="BBBBBB")
     r = 1
     for s in samples:
-        vols = {int(v["id"]) + 1: v
-                for v in read_csv(PROCESSED_DIR / s / "volumes.csv")}
+        vol_dir = PROCESSED_DIR / s
+        if source:
+            vol_dir = vol_dir / source
+        vols = {int(v["id"]) + 1: v for v in read_csv(vol_dir / "volumes.csv")}
         if not vols:
             print(
                 f"[WARNING] sample {s}: no volumes.csv -> volume columns empty")
@@ -173,17 +175,20 @@ def run(samples):
 
     for col in "ABCDEFGHIJK":
         ws.column_dimensions[col].width = 14
-    dst = PROCESSED_DIR / "results_all_samples.xlsx"
+    name = f"results_all_samples_{source}.xlsx" if source else "results_all_samples.xlsx"
+    dst = PROCESSED_DIR / name
     wb.save(dst)
     print(f"Saved {dst}")
     return dst
 
 
 def main(args):
-    run(args.samples)
+    run(args.samples, source=args.source)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", nargs="+", required=True)
+    ap.add_argument("--source", default=None,
+                    help="read volumes from data/processed/<sample>/<source>/")
     main(ap.parse_args())

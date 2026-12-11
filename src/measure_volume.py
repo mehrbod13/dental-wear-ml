@@ -78,8 +78,10 @@ def measure_attachment(points, faces, labels, height, row):
 
 
 # Volumes of all attachments of one scan; None if any input file is missing or mismatched.
-def measure_scan(sample, scan):
+def measure_scan(sample, scan, source=None):
     out_dir = PROCESSED_DIR / sample
+    if source:
+        out_dir = out_dir / source
     paths = {"mesh": scan_path(sample, scan),
              "labels": out_dir / f"{scan}_attachment_labels.npy",
              "height": out_dir / f"{scan}_attachment_height.npy",
@@ -134,8 +136,10 @@ def measure_scan(sample, scan):
 
 
 # Measures every scan of a sample and writes volumes.csv; returns the output path.
-def run(sample):
+def run(sample, source=None):
     out_dir = PROCESSED_DIR / sample
+    if source:
+        out_dir = out_dir / source
     found = [s for s in SCANS if (out_dir / f"{s}_attachments.csv").exists()]
     if not found:
         raise SystemExit(f"\033[31m[ERROR] No <scan>_attachments.csv in {out_dir}. "
@@ -143,7 +147,7 @@ def run(sample):
                          "Run detect_attachments.py first.\033[0m")
     print(f"Scans found: {', '.join(found)}")
 
-    results = {scan: measure_scan(sample, scan) for scan in found}
+    results = {scan: measure_scan(sample, scan, source=source) for scan in found}
     available = {s: r for s, r in results.items() if r is not None}
     if not available:
         raise SystemExit("\033[31m[ERROR] No scan could be measured "
@@ -174,7 +178,7 @@ def run(sample):
 
 
 def main(args):
-    run(args.sample)
+    run(args.sample, source=args.source)
 
 
 if __name__ == "__main__":
@@ -182,4 +186,6 @@ if __name__ == "__main__":
         description="Volume of detected attachments for every detected scan of a sample.")
     ap.add_argument("--sample", required=True,
                     help="Sample folder name, e.g. 2")
+    ap.add_argument("--source", default=None,
+                    help="read artifacts from data/processed/<sample>/<source>/")
     main(ap.parse_args())

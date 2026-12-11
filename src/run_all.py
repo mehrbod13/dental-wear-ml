@@ -35,10 +35,11 @@ def run(script, *a):
 
 
 # Runs detect -> measure -> export for every sample; returns the processed samples.
-def run_all(samples, reverse=False):
+def run_all(samples, reverse=False, cluster=None):
     if not samples:
         raise SystemExit(f"No sample folders found in {DATA_DIR}")
     detect_flags = ["--reverse"] if reverse else []
+    source_flags = ["--source", "graphcut"] if cluster else []
     for s in samples:
         for scan in SCANS:
             # no stale files
@@ -46,8 +47,17 @@ def run_all(samples, reverse=False):
              f"{scan}_attachments.csv").unlink(missing_ok=True)
             run("detect_attachments.py", "--sample",
                 s, "--scan", scan, "--show", "none", *detect_flags)
+            if cluster:
+                (PROCESSED_DIR / s / "graphcut" /
+                 f"{scan}_attachments.csv").unlink(missing_ok=True)
+                run("graphcut_cluster.py", "--sample",
+                    s, "--scan", scan, "--show", "none")
         run("measure_volume.py", "--sample", s)
+        if cluster:
+            run("measure_volume.py", "--sample", s, *source_flags)
     run("export_xlsx.py", "--samples", *samples)
+    if cluster:
+        run("export_xlsx.py", "--samples", *samples, *source_flags)
     return samples
 
 
@@ -58,12 +68,14 @@ def main():
     group.add_argument("--all", action="store_true",
                        help="Auto-discover all active sample folders in data/")
     ap.add_argument("--reverse", action="store_true")
+    ap.add_argument("--cluster", choices=["graphcut"], default=None,
+                    help="also re-segment with the graph-cut stage into graphcut/")
     args = ap.parse_args()
 
     samples = discover_samples() if args.all else args.samples
     if args.all:
         print(f"Discovered samples: {' '.join(samples)}")
-    run_all(samples, reverse=args.reverse)
+    run_all(samples, reverse=args.reverse, cluster=args.cluster)
 
 
 if __name__ == "__main__":
