@@ -75,8 +75,9 @@ MIN_REGION_VERTICES = 20
 
 # Saved mask: attachment down to the rim
 FOOT_MIN = 0.05           # lowest height above the base that still counts as attachment
-FOOT_TILT = 18.0          # wall = normal tilted this much against the base normal (deg)
-FOOT_WIDTH = 0.8          # the mask stays this close to the cleaned region
+# wall = normal tilted this much against the base normal (deg)
+FOOT_TILT = 18.0
+FOOT_WIDTH = 0.3          # the mask stays this close to the cleaned region
 TILT_SMOOTH = 3           # mesh rings the tilt field is smoothed over
 OUTLINE_CELL = 0.05       # tangent-plane raster of the outline
 OUTLINE_SIGMA = 0.2       # Gaussian blur of the outline (level set)
@@ -92,6 +93,7 @@ BASE_BAND_TILT = 20.0    # keeps wall and composite flash out of the band
 BASE_MIN_POINTS = 30
 BASE_MIN_SECTORS = 5
 BASE_SLOPE_MAX = 0.15    # mm/mm bound on the plane correction
+BASE_MAX_RMS = 0.15      # reject plane corrections with a larger band residual
 BASE_ITERS = 3
 RIM_BELOW = 0.5           # mask vertices further below the base are a foreign surface
 MASK_MAJORITY_ROUNDS = 2  # mesh majority filter over the saved mask
@@ -103,7 +105,8 @@ MAX_AREA = 25.0
 MIN_TOP_H = 0.5
 MAX_TOP_H = 2.5           # above this the base surface was mis-fitted
 MAX_N_OCC = 0.65          # |n . occlusal|: attachments sit on near-vertical surfaces
-QC_MAX_RING_RMS = 0.10    # qc_flag = "check" above this (warning, not a rejection)
+# qc_flag = "check" above this (warning, not a rejection)
+QC_MAX_RING_RMS = 0.10
 QC_MAX_AREA = 16.0
 
 LEADER_LENGTH = 6.0       # --show-ids
@@ -204,7 +207,8 @@ def flat_dot(normals, radial, occlusal):
 
 
 def tangent_frame(n):
-    helper = np.array([1.0, 0, 0]) if abs(n[0]) < 0.9 else np.array([0, 1.0, 0])
+    helper = np.array([1.0, 0, 0]) if abs(
+        n[0]) < 0.9 else np.array([0, 1.0, 0])
     e1 = np.cross(n, helper)
     e1 /= np.linalg.norm(e1)
     return e1, np.cross(n, e1)
@@ -310,7 +314,8 @@ def stage1_on_vertices(points, dpts, h, ok):
 # rebuilt from the initial ring with a fixed base. A bad initial ring is left alone: using
 # it would only replace one poor base with another and can under-segment the attachment.
 def refine_cluster(points, normals, vtree, centre, n_ref, seed_pts):
-    patch = np.asarray(vtree.query_ball_point(centre, r=PATCH_RADIUS), dtype=np.int64)
+    patch = np.asarray(vtree.query_ball_point(
+        centre, r=PATCH_RADIUS), dtype=np.int64)
     if len(patch) < 100:
         return None
     P, N = points[patch], normals[patch]
@@ -382,7 +387,8 @@ def patch_graph(points, edges, patch):
     loc[patch] = np.arange(len(patch))
     both = (loc[edges[:, 0]] >= 0) & (loc[edges[:, 1]] >= 0)
     e = loc[edges[both]]
-    w = np.linalg.norm(points[edges[both][:, 0]] - points[edges[both][:, 1]], axis=1)
+    w = np.linalg.norm(points[edges[both][:, 0]] -
+                       points[edges[both][:, 1]], axis=1)
     m = len(patch)
     return coo_matrix((w, (e[:, 0], e[:, 1])), shape=(m, m)).tocsr(), loc
 
@@ -410,13 +416,16 @@ def smooth_outline(uv, sel, tri):
     b2 = (j[keep] / n)[None, :, None]
     pts = (b1 * A[:, None, :] + b2 * B[:, None, :]
            + (1 - b1 - b2) * C[:, None, :]).reshape(-1, 2)
-    lo = np.floor((pts.min(axis=0) - 3 * OUTLINE_SIGMA) / OUTLINE_CELL).astype(int)
-    shape = np.ceil((pts.max(axis=0) + 3 * OUTLINE_SIGMA) / OUTLINE_CELL).astype(int) - lo + 1
+    lo = np.floor((pts.min(axis=0) - 3 * OUTLINE_SIGMA) /
+                  OUTLINE_CELL).astype(int)
+    shape = np.ceil((pts.max(axis=0) + 3 * OUTLINE_SIGMA) /
+                    OUTLINE_CELL).astype(int) - lo + 1
     grid = np.zeros(shape, dtype=np.float32)
     g = np.floor(pts / OUTLINE_CELL).astype(int) - lo
     grid[g[:, 0], g[:, 1]] = 1.0
     grid = binary_fill_holes(grid > 0)
-    grid = gaussian_filter(grid.astype(np.float32), OUTLINE_SIGMA / OUTLINE_CELL) > 0.5
+    grid = gaussian_filter(grid.astype(np.float32),
+                           OUTLINE_SIGMA / OUTLINE_CELL) > 0.5
     idx = np.floor(uv / OUTLINE_CELL).astype(int) - lo
     inside = np.zeros(len(uv), dtype=bool)
     ok = np.all((idx >= 0) & (idx < shape), axis=1)
@@ -432,7 +441,8 @@ def polar_outline(uv, sel):
         return sel
     d = uv - uv[sel].mean(axis=0)
     r = np.linalg.norm(d, axis=1)
-    b = ((np.arctan2(d[:, 1], d[:, 0]) + np.pi) / (2 * np.pi) * POLAR_BINS).astype(int)
+    b = ((np.arctan2(d[:, 1], d[:, 0]) + np.pi) /
+         (2 * np.pi) * POLAR_BINS).astype(int)
     b %= POLAR_BINS
     rho = np.zeros(POLAR_BINS)
     np.maximum.at(rho, b[sel], r[sel])
@@ -440,7 +450,8 @@ def polar_outline(uv, sel):
     if empty.all():
         return sel
     idx = np.arange(POLAR_BINS)
-    rho[empty] = np.interp(idx[empty], idx[~empty], rho[~empty], period=POLAR_BINS)
+    rho[empty] = np.interp(idx[empty], idx[~empty],
+                           rho[~empty], period=POLAR_BINS)
     rho = median_filter(rho, size=POLAR_WINDOW, mode="wrap")
     return sel & (r <= rho[b] + 0.05)
 
@@ -460,10 +471,13 @@ def fit_plane_robust(band_u, band_v, band_r, passes=3, k=3.0, floor=0.05):
         med = np.median(res[keep])
         sigma = 1.4826 * np.median(np.abs(res[keep] - med))
         keep = np.abs(res - med) < max(k * sigma, floor)
+    if keep.sum() < 12:
+        return None
     if abs(abc[1]) > BASE_SLOPE_MAX or abs(abc[2]) > BASE_SLOPE_MAX:
         abc[1] = np.clip(abc[1], -BASE_SLOPE_MAX, BASE_SLOPE_MAX)
         abc[2] = np.clip(abc[2], -BASE_SLOPE_MAX, BASE_SLOPE_MAX)
-        abc[0] = np.median(band_r - abc[1] * band_u - abc[2] * band_v)
+        abc[0] = np.median(band_r[keep] - abc[1] *
+                           band_u[keep] - abc[2] * band_v[keep])
     rms = float(np.sqrt(np.mean((band_r - Au @ abc)[keep] ** 2)))
     return abc, rms, int(keep.sum())
 
@@ -499,7 +513,7 @@ def majority_filter(sel, binary, rounds):
 #
 # Returns (vertex indices, heights above the anchored base, stage-2 quadric, band rms).
 def saved_mask(points, normals, faces, edges, core, patch, patch_h, h1, coef, centre,
-               n_ref):
+               n_ref, foot_width=FOOT_WIDTH):
     adj, loc = patch_graph(points, edges, patch)
     e1, e2 = tangent_frame(n_ref)
     rel = points[patch] - centre
@@ -514,7 +528,7 @@ def saved_mask(points, normals, faces, edges, core, patch, patch_h, h1, coef, ce
         np.einsum("ij,ij->i", normals[patch], nb), 0.0, 1.0)))
     tilt = smooth_field(adj, tilt, TILT_SMOOTH)
 
-    near = cKDTree(points[core]).query(points[patch])[0] <= FOOT_WIDTH
+    near = cKDTree(points[core]).query(points[patch])[0] <= foot_width
     tooth = (~np.isnan(h1)) & (h1 < GUARD_H) & (tilt < FOOT_TILT)
     tri = loc[faces[(loc[faces[:, 0]] >= 0) & (loc[faces[:, 1]] >= 0)
                     & (loc[faces[:, 2]] >= 0)]]
@@ -526,17 +540,19 @@ def saved_mask(points, normals, faces, edges, core, patch, patch_h, h1, coef, ce
         return polar_outline(uv, smooth_outline(uv, body | foot, tri))
 
     def base_fit(inside):
-        # Distances in the tangent plane: a fold of the mesh can be close in 3D.
+        if not inside.any():
+            return None
+        # Distances in the tangent plane, restricted to the same surface layer as the base.
         d_rim = cKDTree(uv[inside]).query(uv)[0]
         for scale in BASE_BAND_SCALES:
             band = (d_rim >= BASE_BAND_IN) & (d_rim <= BASE_BAND_OUT * scale) & (
-                tilt <= BASE_BAND_TILT)
+                tilt <= BASE_BAND_TILT) & (np.abs(patch_h) <= RIM_BELOW)
             band &= ~((~np.isnan(h1)) & (h1 >= GUARD_H))
             if band.sum() < BASE_MIN_POINTS or len(
                     np.unique(sector[band])) < BASE_MIN_SECTORS:
                 continue
             fit = fit_plane_robust(u[band], v[band], patch_h[band])
-            if fit is not None:
+            if fit is not None and fit[1] <= BASE_MAX_RMS:
                 return fit
         return None
 
@@ -590,7 +606,7 @@ def grow_candidate(mem, dpts, bn, ctx, foot_width):
     if foot_width > 0:
         mask_idx, mask_h, _, rim_rms = saved_mask(
             points, normals, faces, edges, idx, res["patch"], res["patch_h"],
-            h1[res["patch"]], res["coef"], res["centre"], n_ref)
+            h1[res["patch"]], res["coef"], res["centre"], n_ref, foot_width)
     else:
         mask_idx, mask_h, rim_rms = idx, hh, np.nan
     cand = dict(
@@ -613,7 +629,8 @@ def gate_reasons(c, kept, taken):
         dmin = np.linalg.norm(np.array([k["cen"] for k in kept]) - c["cen"],
                               axis=1).min()
         if dmin < MIN_SEPARATION:
-            reasons.append(f"{dmin:.1f} mm from a kept attachment (< {MIN_SEPARATION})")
+            reasons.append(
+                f"{dmin:.1f} mm from a kept attachment (< {MIN_SEPARATION})")
     if not (MIN_AREA <= c["area"] <= MAX_AREA):
         reasons.append(f"area {c['area']:.1f} outside {MIN_AREA}-{MAX_AREA}")
     if not (MIN_TOP_H <= c["h95"] <= MAX_TOP_H):
@@ -648,8 +665,10 @@ def draw_ids(seg, rows):
     nrm = np.array([[r["nx"], r["ny"], r["nz"]] for r in rows])
     tips = cen + LEADER_LENGTH * nrm
     m = len(rows)
-    lines = [[i, m + i] for i in range(m)] + [[m + i, m + i + 1] for i in range(m - 1)]
-    colors = [[0, 0, 0]] * m + [[f, 0, 1 - f] for f in np.linspace(0, 1, m - 1)]
+    lines = [[i, m + i]
+             for i in range(m)] + [[m + i, m + i + 1] for i in range(m - 1)]
+    colors = [[0, 0, 0]] * m + [[f, 0, 1 - f]
+                                for f in np.linspace(0, 1, m - 1)]
     ls = o3d.geometry.LineSet(o3d.utility.Vector3dVector(np.vstack([cen, tips])),
                               o3d.utility.Vector2iVector(lines))
     ls.colors = o3d.utility.Vector3dVector(colors)
@@ -671,7 +690,8 @@ def draw_ids(seg, rows):
         app.add_window(vis)
         app.run()
     except (AttributeError, TypeError) as e:
-        print(f"[!] Text labels not available in this Open3D ({e}); showing lines only")
+        print(
+            f"[!] Text labels not available in this Open3D ({e}); showing lines only")
         o3d.visualization.draw_geometries([seg, ls], window_name=title,
                                           width=1024, height=768)
 
@@ -716,7 +736,8 @@ def run(sample, scan="T1", reverse=False, show="seg", show_ids=False,
 
     wtree = cKDTree(dpts)
     areas = vertex_areas(points, faces)
-    wp_area = np.bincount(wtree.query(points)[1], weights=areas, minlength=len(dpts))
+    wp_area = np.bincount(wtree.query(
+        points)[1], weights=areas, minlength=len(dpts))
     mesh_edges = edges_of(faces)
 
     # 3. Which working points are evaluated
@@ -767,7 +788,8 @@ def run(sample, scan="T1", reverse=False, show="seg", show_ids=False,
         tag, c, reasons = evaluate_cluster(seed_area, mem, dpts, bn, h, ctx,
                                            kept, taken, foot_width)
         if reasons:
-            print(f"  [skip] {tag} | {describe(c) if c else ''} | {'; '.join(reasons)}")
+            print(
+                f"  [skip] {tag} | {describe(c) if c else ''} | {'; '.join(reasons)}")
             continue
         taken[c["idx"]] = True
         kept.append(c)
@@ -787,7 +809,8 @@ def run(sample, scan="T1", reverse=False, show="seg", show_ids=False,
             if c is not None and c["rms"] > QC_MAX_RING_RMS:
                 reasons.append(f"ring_rms {c['rms']:.3f} > {QC_MAX_RING_RMS}")
             if reasons:
-                print(f"  [skip] {tag} | {describe(c) if c else ''} | {'; '.join(reasons)}")
+                print(
+                    f"  [skip] {tag} | {describe(c) if c else ''} | {'; '.join(reasons)}")
             else:
                 pool.append(c)
         pool.sort(key=lambda c: c["rms"])
@@ -795,7 +818,8 @@ def run(sample, scan="T1", reverse=False, show="seg", show_ids=False,
             reasons = gate_reasons(c, kept, taken) if len(kept) < expected_count \
                 else ["no free slot"]
             if reasons:
-                print(f"  [skip] {c['tag']} | {describe(c)} | {'; '.join(reasons)}")
+                print(
+                    f"  [skip] {c['tag']} | {describe(c)} | {'; '.join(reasons)}")
                 continue
             taken[c["idx"]] = True
             kept.append(c)
@@ -804,7 +828,8 @@ def run(sample, scan="T1", reverse=False, show="seg", show_ids=False,
     labels_out = np.full(n, -1, dtype=np.int32)
     height_out = np.full(n, np.nan, dtype=np.float32)
     rows = []
-    order = arch_order(np.array([k["cen"] for k in kept]), occ, reverse) if kept else []
+    order = arch_order(np.array([k["cen"]
+                       for k in kept]), occ, reverse) if kept else []
     print("\nAttachments in arch order (#0 = first):")
     for new_id, j in enumerate(order):
         k = kept[j]
@@ -863,7 +888,8 @@ def main(args):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(
         description="Detect attachments on one scan automatically.")
-    ap.add_argument("--sample", required=True, help="Sample folder name, e.g. 2")
+    ap.add_argument("--sample", required=True,
+                    help="Sample folder name, e.g. 2")
     ap.add_argument("--scan", choices=SCANS, default="T1",
                     help="which scan to process (T1_aligned needs align.py first)")
     ap.add_argument("--reverse", action="store_true",

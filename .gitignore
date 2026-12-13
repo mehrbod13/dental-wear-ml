@@ -29,4 +29,5 @@ Thumbs.db
 *.npy
 
 # Testing
-/tmp_validation
+/tmp
+/research
